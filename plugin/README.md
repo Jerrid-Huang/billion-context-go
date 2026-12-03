@@ -55,7 +55,9 @@ uses the host home directory by default and honors the native config roots
 `OPENCODE_CONFIG`/`XDG_CONFIG_HOME`, `KIMI_CODE_HOME`, `HERMES_HOME`, and
 `ZCODE_HOME`; `--home` overrides them. On Windows npm `.cmd`/`.bat` shims are
 resolved before probing opencode, and the opencode 2.x shim exports a `file://`
-URL.
+URL. The Windows smoke test is
+[`scripts/windows-smoke.mjs`](scripts/windows-smoke.mjs); see
+[`scripts/README.md`](scripts/README.md).
 
 ## Entry points
 
