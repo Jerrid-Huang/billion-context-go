@@ -66,12 +66,15 @@ type stats struct {
 }
 
 func main() {
-	ts := flag.String("ts", "/home/uker/bili-go/b-sessions/index.db", "TypeScript session database")
+	ts := flag.String("ts", "", "TypeScript session database (required)")
 	dsn := flag.String("dsn", os.Getenv("BILI_DATABASE_URL"), "PostgreSQL DSN for -write")
 	write := flag.Bool("write", false, "insert into PostgreSQL instead of only reporting")
 	migrate := flag.Bool("migrate", true, "apply embedded migrations before writing")
 	only := flag.String("session", "", "import only this session id")
 	flag.Parse()
+	if *ts == "" {
+		fail("-ts is required")
+	}
 	if *write && *dsn == "" {
 		fail("write requires -dsn or BILI_DATABASE_URL")
 	}
