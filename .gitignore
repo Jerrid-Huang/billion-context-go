@@ -1,6 +1,6 @@
 build/
-bili-import-ts
-bili-migrate
+/bili-import-ts
+/bili-migrate
 *.log
 *.db
 .DS_Store
