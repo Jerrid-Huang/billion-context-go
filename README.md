@@ -1,5 +1,7 @@
 # billion-context-go
 
+[English](README.md) | [中文](README.zh-CN.md)
+
 Go implementation of [billion-context](https://github.com/ranxianglei/billion-context):
 a PostgreSQL-backed context-compression proxy for AI coding agents.
 
