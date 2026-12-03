@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { normalizeOrigin } from "./core.js";
 
@@ -58,6 +58,19 @@ function packageVersion(): string {
   } catch {
     return "0.1.0";
   }
+}
+
+function envDir(opts: CliOptions, ...names: string[]): string | undefined {
+  if (opts.homeExplicit) return undefined;
+  for (const name of names) {
+    const raw = process.env[name]?.trim();
+    if (raw !== undefined && raw.length > 0) return path.resolve(raw);
+  }
+  return undefined;
+}
+
+function homeDir(opts: CliOptions, ...segments: string[]): string {
+  return path.join(opts.home, ...segments);
 }
 
 function readText(file: string): string | undefined {
@@ -295,12 +308,12 @@ function removeYamlListEntry(text: string, key: string, value: string): { text: 
 // --- claude ---
 
 function claudeFile(opts: CliOptions): string {
-  return path.join(opts.home, ".claude", "settings.json");
+  return path.join(envDir(opts, "CLAUDE_CONFIG_DIR") ?? homeDir(opts, ".claude"), "settings.json");
 }
 
 function claudeMcpEntry(opts: CliOptions): JsonObject {
   return {
-    command: "node",
+    command: process.execPath,
     args: [distFile("mcp.js")],
     env: {
       BILLION_CONTEXT_GO_PROXY: opts.proxy,
@@ -365,7 +378,7 @@ function claudeInstalled(opts: CliOptions): boolean {
 // --- codex ---
 
 function codexFile(opts: CliOptions): string {
-  return path.join(opts.home, ".codex", "config.toml");
+  return path.join(envDir(opts, "CODEX_HOME") ?? homeDir(opts, ".codex"), "config.toml");
 }
 
 function tomlString(value: string): string {
@@ -376,7 +389,7 @@ function codexBlock(opts: CliOptions): string {
   const lines = [MANAGED_START];
   lines.push(
     "[mcp_servers.bili]",
-    'command = "node"',
+    `command = ${tomlString(process.execPath)}`,
     `args = [${tomlString(distFile("mcp.js"))}]`,
     `env = { BILLION_CONTEXT_GO_PROXY = ${tomlString(opts.proxy)} }`
   );
@@ -428,7 +441,7 @@ function codexInstalled(opts: CliOptions): boolean {
 // --- pi ---
 
 function piFile(opts: CliOptions): string {
-  return path.join(opts.home, ".pi", "agent", "settings.json");
+  return path.join(envDir(opts, "PI_CODING_AGENT_DIR", "PI_HOME") ?? homeDir(opts, ".pi", "agent"), "settings.json");
 }
 
 function piEntry(): string {
@@ -473,7 +486,9 @@ function piInstalled(opts: CliOptions): boolean {
 // --- omp ---
 
 function ompFile(opts: CliOptions): string {
-  return path.join(opts.home, ".omp", "agent", "config.yml");
+  let base = envDir(opts, "PI_CODING_AGENT_DIR") ?? homeDir(opts, ".omp", "agent");
+  if (base.endsWith("-bili") && base.length > "-bili".length) base = base.slice(0, -"-bili".length);
+  return path.join(base, "config.yml");
 }
 
 function ompEntry(): string {
@@ -522,7 +537,15 @@ function ompInstalled(opts: CliOptions): boolean {
 // --- opencode ---
 
 function opencodeFile(opts: CliOptions): string {
-  return path.join(opts.home, ".config", "opencode", "opencode.json");
+  const explicit = envDir(opts, "OPENCODE_CONFIG");
+  if (explicit !== undefined) return explicit;
+  const xdg = envDir(opts, "XDG_CONFIG_HOME");
+  const dir = path.join(xdg ?? homeDir(opts, ".config"), "opencode");
+  for (const name of ["opencode.json", "config.json"]) {
+    const candidate = path.join(dir, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return path.join(dir, "opencode.json");
 }
 
 function opencodeEntry(): string {
@@ -531,13 +554,32 @@ function opencodeEntry(): string {
 
 const opencodeMajorCache = new Map<string, number>();
 
+function resolveExecutable(command: string): { command: string; viaShell: boolean } {
+  if (process.platform !== "win32") return { command, viaShell: false };
+  const hasPath = command.includes("/") || command.includes("\\");
+  const hasExtension = /\.[A-Za-z0-9]+$/.test(command);
+  if (hasPath || hasExtension) return { command, viaShell: /\.(cmd|bat)$/i.test(command) };
+  const dirs = (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter((dir) => dir.length > 0);
+  const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter((ext) => ext.length > 0);
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, command + ext.toLowerCase());
+      if (fs.existsSync(candidate)) return { command: candidate, viaShell: /\.(cmd|bat)$/i.test(candidate) };
+    }
+  }
+  return { command, viaShell: false };
+}
+
 function detectOpencodeMajor(): number {
   const command = process.env.BILI_CLIENT_BIN?.trim() || "opencode";
   const cached = opencodeMajorCache.get(command);
   if (cached !== undefined) return cached;
   let major = 1;
   try {
-    const output = execFileSync(command, ["--version"], { timeout: 3_000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    const resolved = resolveExecutable(command);
+    const output = resolved.viaShell
+      ? execFileSync(`"${resolved.command.replaceAll("%", "%%")}" --version`, { shell: true, timeout: 5_000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true })
+      : execFileSync(resolved.command, ["--version"], { timeout: 5_000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
     const match = /(\d+)\s*\./.exec(output);
     if (match !== null) major = Number.parseInt(match[1]!, 10);
   } catch {
@@ -558,7 +600,7 @@ function opencodeShimIndex(file: string): string {
 function opencodeShimText(opts: CliOptions, native: string): string {
   return [
     `if (!process.env.BILLION_CONTEXT_GO_PROXY) process.env.BILLION_CONTEXT_GO_PROXY = ${JSON.stringify(opts.proxy)};`,
-    `export { default } from ${JSON.stringify(native)};`,
+    `export { default } from ${JSON.stringify(pathToFileURL(native).href)};`,
     ""
   ].join("\n");
 }
@@ -647,7 +689,7 @@ function opencodeInstall(opts: CliOptions): string {
   const mcp = objectField(data, "mcp", file);
   mcp.bili = {
     type: "local",
-    command: ["node", distFile("mcp.js")],
+    command: [process.execPath, distFile("mcp.js")],
     enabled: true,
     environment: { BILLION_CONTEXT_GO_PROXY: opts.proxy }
   };
@@ -726,11 +768,11 @@ function opencodeInstalled(opts: CliOptions): boolean {
 // --- kimi ---
 
 function kimiHome(opts: CliOptions): string {
-  if (!opts.homeExplicit) {
-    const explicit = process.env.KIMI_CODE_HOME?.trim();
-    if (explicit !== undefined && explicit.length > 0) return explicit;
-  }
-  return path.join(opts.home, ".kimi");
+  const explicit = envDir(opts, "KIMI_CODE_HOME");
+  if (explicit !== undefined) return explicit;
+  const modern = homeDir(opts, ".kimi-code");
+  const legacy = homeDir(opts, ".kimi");
+  return fs.existsSync(modern) || !fs.existsSync(legacy) ? modern : legacy;
 }
 
 function kimiDir(opts: CliOptions): string {
@@ -748,7 +790,7 @@ function kimiManifest(opts: CliOptions): JsonObject {
     description: "Thin MCP bridge to the Go billion-context proxy",
     mcpServers: {
       bili: {
-        command: "node",
+        command: process.execPath,
         args: [distFile("mcp.js")],
         env: { BILLION_CONTEXT_GO_PROXY: opts.proxy }
       }
@@ -785,7 +827,7 @@ function kimiRemove(opts: CliOptions): string {
 // --- hermes ---
 
 function hermesDir(opts: CliOptions): string {
-  return path.join(opts.home, ".hermes", "plugins", "billion-context-go");
+  return path.join(envDir(opts, "HERMES_HOME") ?? homeDir(opts, ".hermes"), "plugins", "billion-context-go");
 }
 
 function hermesFile(opts: CliOptions): string {
@@ -801,7 +843,7 @@ function hermesYaml(opts: CliOptions): string {
     `description: "Thin MCP bridge to the Go billion-context proxy"`,
     "mcpServers:",
     "  bili:",
-    "    command: node",
+    `    command: ${yamlScalar(process.execPath)}`,
     "    args:",
     `      - ${yamlScalar(distFile("mcp.js"))}`,
     "    env:",
@@ -842,7 +884,7 @@ function hermesRemove(opts: CliOptions): string {
 // --- zcode ---
 
 function zcodeFile(opts: CliOptions): string {
-  return path.join(opts.home, ".zcode", "cli", "config.json");
+  return path.join(envDir(opts, "ZCODE_HOME") ?? homeDir(opts, ".zcode"), "cli", "config.json");
 }
 
 function zcodeInstall(opts: CliOptions): string {
@@ -855,7 +897,7 @@ function zcodeInstall(opts: CliOptions): string {
   const servers = objectField(mcp, "servers", file);
   servers.bili = {
     type: "stdio",
-    command: "node",
+    command: process.execPath,
     args: [distFile("mcp.js")],
     env: { BILLION_CONTEXT_GO_PROXY: opts.proxy }
   };
@@ -1078,7 +1120,9 @@ function isCliEntry(): boolean {
   const entry = process.argv[1];
   if (entry === undefined) return false;
   try {
-    return fs.realpathSync(path.resolve(entry)) === fs.realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = fs.realpathSync(path.resolve(entry));
+    const selfPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === "win32" ? entryPath.toLowerCase() === selfPath.toLowerCase() : entryPath === selfPath;
   } catch {
     return false;
   }

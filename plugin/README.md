@@ -47,6 +47,16 @@ export BILI_GO_MAX_OUTPUT=64000
 
 Without them the proxy keeps its configured `modelContextLimit`.
 
+## Platform support
+
+The installer runs on Linux, macOS, and Windows with Node.js 20 or newer. It
+uses the host home directory by default and honors the native config roots
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`/`PI_HOME`,
+`OPENCODE_CONFIG`/`XDG_CONFIG_HOME`, `KIMI_CODE_HOME`, `HERMES_HOME`, and
+`ZCODE_HOME`; `--home` overrides them. On Windows npm `.cmd`/`.bat` shims are
+resolved before probing opencode, and the opencode 2.x shim exports a `file://`
+URL.
+
 ## Entry points
 
 | Harness | Entry point |
