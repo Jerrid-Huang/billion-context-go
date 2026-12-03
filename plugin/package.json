@@ -1,0 +1,48 @@
+{
+  "name": "billion-context-go-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Thin harness plugins for the Go billion-context proxy: attach-only, no proxy spawning.",
+  "exports": {
+    ".": "./dist/agent/dsh-native.js",
+    "./dsh": "./dist/agent/dsh-native.js",
+    "./pi": "./dist/agent/pi-native.js",
+    "./omp": "./dist/agent/omp-native.js",
+    "./opencode": "./dist/agent/opencode-native.js",
+    "./mcp": "./dist/mcp.js",
+    "./core": "./dist/core.js",
+    "./install": "./dist/install.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "bili-go-plugin": "./dist/install.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "@types/node": "^22.0.0"
+  },
+  "files": [
+    "dist",
+    "dsh.bundle.patch.yml",
+    "README.md",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./dsh.bundle.patch.yml"
+    }
+  },
+  "pi": {
+    "extensions": [
+      "./dist/agent/pi-native.js"
+    ]
+  }
+}

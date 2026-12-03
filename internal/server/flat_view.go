@@ -1,0 +1,275 @@
+package server
+
+import (
+	"fmt"
+
+	"billioncontext/internal/core"
+	"billioncontext/internal/flatledger"
+	"billioncontext/internal/marker"
+	"billioncontext/internal/summary"
+	"billioncontext/internal/unit"
+)
+
+// flatNumbering fixes bNN for one downstream request: a block keeps its number
+// across all upstream rounds of that request, and a block seen twice reuses it.
+type flatNumbering struct {
+	next int
+	ids  map[flatledger.Hash]int
+}
+
+func newFlatNumbering() *flatNumbering {
+	return &flatNumbering{ids: make(map[flatledger.Hash]int)}
+}
+
+func (n *flatNumbering) number(id flatledger.Hash) int {
+	if existing, ok := n.ids[id]; ok {
+		return existing
+	}
+	number := n.next
+	n.next++
+	n.ids[id] = number
+	return number
+}
+
+// flatView is one upstream round's view: the client's messages with each folded
+// range replaced by its summary, plus the visible blocks and their bNN.
+type flatView struct {
+	Messages []core.CoreMessage
+	Blocks   []flatViewBlock
+	// UnitOf is parallel to Messages: the view unit index each message came from.
+	UnitOf []int
+	// Clean is the cleaned source, Units the unit table it was grouped into.
+	Clean []core.CoreMessage
+	Units unit.Table
+	// Hashes is parallel to Units: the ledger hash of each unit.
+	Hashes []flatledger.Hash
+	// VisibleUnits lists the source unit index of each visible unit, in view order;
+	// a compress range addresses this list through mNNNNN.
+	VisibleUnits []int
+	Ledger       *flatledger.Ledger
+	// Elements is the ONLY hash sequence in the view: exactly one hash per
+	// rendered element - the unit hash for a unit, the block id for a summary.
+	// A tool pair is several messages but one element and therefore one hash;
+	// nothing in the engine may derive a sequence per wire message.
+	Elements []flatledger.Hash
+	// ElementAt is parallel to Messages: the Elements index of the element the
+	// message belongs to (a summary message owns its own element).
+	ElementAt []int
+	// RefAt[i] is the view position of the i-th visible unit (mNNNNN).
+	RefAt []int
+	// LastUserUnit is the source unit that carries the last real user message
+	// (a tool result is wire-role user but belongs to the tool loop). -1 when
+	// the source has none.
+	LastUserUnit int
+}
+
+type flatViewBlock struct {
+	Number int
+	Block  flatledger.Block
+	// Units are the source unit indexes this block covers, in order. Decompress
+	// replays exactly these messages, so a repeated hash never picks the wrong
+	// occurrence.
+	Units []int
+	// Element is the Elements index this summary occupies. A compress range may
+	// end or start on it exactly like a unit, addressed by its bNN.
+	Element int
+}
+
+// buildFlatView matches the request against the flat ledger and renders the
+// compressed view. Matching ignores alive; a dead block that remains visible is
+// expanded by the matcher, so only live summaries appear here.
+func buildFlatView(source []core.CoreMessage, ledger *flatledger.Ledger, numbering *flatNumbering) (flatView, error) {
+	return buildFlatViewClean(source, ledger, numbering)
+}
+
+// buildFlatViewClean renders a source that is already inbound-clean. A flat
+// session stores exactly that form, so refreshing a request must not clean it a
+// second time: the copy is tens of megabytes for a large transcript and buys
+// nothing.
+func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, numbering *flatNumbering) (flatView, error) {
+	if ledger == nil {
+		return flatView{}, fmt.Errorf("flat view: no ledger")
+	}
+	table, err := unit.BuildTable(clean)
+	if err != nil {
+		return flatView{}, fmt.Errorf("flat view: %w", err)
+	}
+	hashes := make([]flatledger.Hash, 0, table.Len())
+	for _, id := range table.IDs {
+		hash, ok := flatledger.FromIdentity(id)
+		if !ok {
+			return flatView{}, fmt.Errorf("flat view: identity %q is not a hash", id)
+		}
+		hashes = append(hashes, hash)
+	}
+	result := ledger.Render(hashes)
+	// The last real user message may be swallowed by a matched block (a forked
+	// or replayed conversation, or a block another scope already owns). Remember
+	// its unit so the session can append that one message at the end of the view.
+	lastUserUnit := -1
+	for u := table.Len() - 1; u >= 0 && lastUserUnit < 0; u-- {
+		for _, at := range table.Messages(u) {
+			// A tool result carries RoleUser on the wire but is not a message
+			// the fold may hide: it belongs to the tool loop, not to the user.
+			if clean[at].Role == core.RoleUser && clean[at].ContentType != core.ContentToolResult {
+				lastUserUnit = u
+				break
+			}
+		}
+	}
+
+	view := flatView{
+		Messages:     make([]core.CoreMessage, 0, len(clean)),
+		UnitOf:       make([]int, 0, len(clean)),
+		RefAt:        make([]int, 0, table.Len()),
+		Clean:        clean,
+		Units:        table,
+		Hashes:       hashes,
+		Ledger:       ledger,
+		LastUserUnit: lastUserUnit,
+	}
+	var countUnits func(id flatledger.Hash, depth int) int
+	countUnits = func(id flatledger.Hash, depth int) int {
+		if depth > 64 {
+			return 1
+		}
+		block, ok := ledger.Lookup(id)
+		if !ok {
+			return 1
+		}
+		total := 0
+		for _, hash := range block.Sequence() {
+			total += countUnits(hash, depth+1)
+		}
+		return total
+	}
+	// Assign every source message to the element that renders it. Elements stay
+	// in matcher order; a unit's call and result need not be adjacent in the
+	// source (call A, call B, result A, result B), so rendering walks elements
+	// and emits each unit as one atomic group.
+	type elementInfo struct {
+		unit   int // source unit for a visible unit; -1 for a summary
+		number int // bNN for a summary
+		block  flatledger.Block
+	}
+	elementOf := make([]int, len(clean))
+	for i := range elementOf {
+		elementOf[i] = -1
+	}
+	infos := make([]elementInfo, 0, len(result.Output))
+	inputPos := 0
+	for _, hash := range result.Output {
+		if block, ok := ledger.Lookup(hash); ok {
+			number := numbering.number(hash)
+			covered := countUnits(hash, 0)
+			if inputPos+covered > len(hashes) {
+				covered = len(hashes) - inputPos
+			}
+			element := len(infos)
+			unitIndexes := make([]int, 0, covered)
+			for i := 0; i < covered; i++ {
+				u := inputPos + i
+				unitIndexes = append(unitIndexes, u)
+				for _, at := range table.Messages(u) {
+					if elementOf[at] >= 0 {
+						return flatView{}, fmt.Errorf("flat view: source message %d belongs to two units", at)
+					}
+					elementOf[at] = element
+				}
+			}
+			inputPos += covered
+			view.Blocks = append(view.Blocks, flatViewBlock{Number: number, Block: block, Units: unitIndexes, Element: element})
+			infos = append(infos, elementInfo{unit: -1, number: number, block: block})
+			view.Elements = append(view.Elements, block.ID())
+			continue
+		}
+		if inputPos >= len(hashes) {
+			return flatView{}, fmt.Errorf("flat view: matcher produced more units than the input")
+		}
+		u := inputPos
+		inputPos++
+		element := len(infos)
+		for _, at := range table.Messages(u) {
+			if elementOf[at] >= 0 {
+				return flatView{}, fmt.Errorf("flat view: source message %d belongs to two units", at)
+			}
+			elementOf[at] = element
+		}
+		infos = append(infos, elementInfo{unit: u})
+		view.Elements = append(view.Elements, hashes[u])
+	}
+	if inputPos != len(hashes) {
+		return flatView{}, fmt.Errorf("flat view: matcher consumed %d of %d units", inputPos, len(hashes))
+	}
+
+	// Render one element at a time in matcher order. A unit is atomic: its call
+	// and result are emitted together even when another unit's messages sat
+	// between them in the source (parallel calls). Splitting a visible pair
+	// would put a summary between a tool_use and the tool_result that answers
+	// it, which every provider rejects; folding B must move B's whole pair and
+	// leave A's call and result adjacent.
+	nextUnit := 0
+	for element, info := range infos {
+		if info.unit >= 0 {
+			unit := nextUnit
+			nextUnit++
+			view.VisibleUnits = append(view.VisibleUnits, info.unit)
+			for i, at := range table.Messages(info.unit) {
+				if i == 0 {
+					view.RefAt = append(view.RefAt, len(view.Messages))
+				}
+				view.Messages = append(view.Messages, clean[at])
+				view.UnitOf = append(view.UnitOf, unit)
+				view.ElementAt = append(view.ElementAt, element)
+			}
+			continue
+		}
+		text := summary.SummaryHeader + "\n" + info.block.Summary
+		message := core.CoreMessage{
+			ID:          fmt.Sprintf("flat_summary_%d", info.number),
+			Role:        core.RoleSystem,
+			ContentType: core.ContentText,
+			Text:        &text,
+		}
+		message.ACPPrefix = marker.TagLine(fmt.Sprintf("b%d", info.number), info.block.SummaryTokens, "text", nil)
+		view.Messages = append(view.Messages, message)
+		view.UnitOf = append(view.UnitOf, -1)
+		view.ElementAt = append(view.ElementAt, element)
+	}
+	for at, element := range elementOf {
+		if element < 0 {
+			return flatView{}, fmt.Errorf("flat view: source message %d belongs to no element", at)
+		}
+	}
+	tagFlatView(view.Messages, view.UnitOf)
+	return view, nil
+}
+
+// tagFlatView numbers the visible units m00000, m00001, ... and puts the ref on
+// the first taggable part of each unit. Assistant parts stay untagged: the PTC
+// model copies an assistant tag into its next output.
+func tagFlatView(messages []core.CoreMessage, unitOf []int) {
+	numbered := make(map[int]int, len(unitOf))
+	next := 0
+	for i := range messages {
+		unit := unitOf[i]
+		if unit < 0 {
+			continue
+		}
+		ref, ok := numbered[unit]
+		if !ok {
+			ref = next
+			next++
+			numbered[unit] = ref
+		}
+		message := &messages[i]
+		message.ACPPrefix = ""
+		if message.Role == core.RoleAssistant || message.ContentType == core.ContentToolCall {
+			continue
+		}
+		if message.ContentType != core.ContentText && message.ContentType != core.ContentToolResult {
+			continue
+		}
+		message.ACPPrefix = marker.TagLine(fmt.Sprintf("m%05d", ref), 0, "text", nil)
+	}
+}

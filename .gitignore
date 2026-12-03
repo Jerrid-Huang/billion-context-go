@@ -1,0 +1,8 @@
+build/
+bili-import-ts
+bili-migrate
+*.log
+*.db
+.DS_Store
+plugin/node_modules/
+plugin/dist/

@@ -1,0 +1,8 @@
+# billion-context-go-plugin dsh bundle layer.
+# Mounted when the profile's package.json lists billion-context-go-plugin in
+# dsh.profile.bundles. Unlike the reference package there is no compaction-gate
+# entry: the Go proxy owns no compaction lifecycle and the plugin does not
+# touch dsh's compaction rows.
+- insert:
+    - id: bili-go-native
+      name: billion-context-go-plugin

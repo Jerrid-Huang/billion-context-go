@@ -1,0 +1,94 @@
+# billion-context-go plugin
+
+Thin harness plugins for the Go **billion-context** proxy. Each entry point
+attaches to an already-running proxy: it registers the tools the proxy's
+manifest serves, forwards native tool calls to `POST /__bili/plugin/tool`,
+and stamps the plugin identity headers on model requests. The package is
+**attach-only** - it never spawns, restarts, rotates or stops a proxy.
+
+## Build
+
+```bash
+cd plugin
+./node_modules/.bin/tsc -p tsconfig.json
+```
+
+Build output goes to `dist/`. The compiled JavaScript is ESM and needs
+Node.js >= 20.
+
+## Configure
+
+Point the plugin at the proxy origin:
+
+```bash
+export BILLION_CONTEXT_GO_PROXY="http://127.0.0.1:8787"
+```
+
+The default is `http://127.0.0.1:8787`. The Go proxy must already be
+running (for example `../build/bili start --addr 127.0.0.1:8787 --dsn postgres:///billion_context`); these plugins never
+start one. The shared resolver also accepts `BILI_GO_PROXY` and
+`BILI_MCP_PROXY` (compatibility); an explicit `BILLION_CONTEXT_GO_PROXY`
+wins when several are set.
+
+### Context window
+
+The Go proxy sizes compression against the context window the plugin stamps
+(`x-bili-plugin-context-window`). The proxy honors that header only when the
+stamped model (`x-bili-plugin-model`) matches the request body's model, so a
+plugin stamps both or neither. Native adapters read the host's own model
+registry when the host exposes one (dsh: `ctx.llm.resolveModelInfo`, pi:
+`ctx.model`); every adapter also accepts these environment fallbacks:
+
+```bash
+export BILI_GO_MODEL="group/deepseek-flash-free"
+export BILI_GO_CONTEXT_WINDOW=1000000
+export BILI_GO_MAX_OUTPUT=64000
+```
+
+Without them the proxy keeps its configured `modelContextLimit`.
+
+## Entry points
+
+| Harness | Entry point |
+| --- | --- |
+| dsh | `dist/agent/dsh-native.js` |
+| pi | `dist/agent/pi-native.js` |
+| omp | `dist/agent/omp-native.js` |
+| opencode | `dist/agent/opencode-native.js` |
+| MCP hosts (claude, codex, kimi, hermes, zcode) | `dist/mcp.js` |
+
+The same files are re-exported from `package.json` as `./dsh`, `./pi`,
+`./omp`, `./opencode` and `./mcp`. See [docs/harnesses.md](docs/harnesses.md)
+for the per-harness support matrix and what was actually exercised locally.
+
+## Differences from the reference plugin
+
+This package is a thin client for the Go proxy, not a port of the reference
+`billion-context` launcher. In particular:
+
+- **No proxy lifecycle.** The reference plugin spawns, health-manages and
+  rotates a Node proxy child; these plugins only attach to an existing proxy.
+- **No fork / snapshot / incremental-turn support.** The Go proxy does not
+  implement those endpoints.
+- **No external-summary or compaction-gate support.** The Go proxy owns no
+  external-summary or host-compaction lifecycle, so there are no
+  `dsh-compaction-gate`-style entry points.
+- **Empty capabilities.** The Go manifest advertises an empty `capabilities`
+  object, so consumers must not infer fork/snapshot support from the manifest.
+- **Smaller tool-result contract.** Go tool responses may omit the reference
+  proxy's optional `outcome` and `blocksCreated` fields; consumers must rely
+  on `result` alone.
+
+## Tests
+
+The tests use `node:test` + `node:assert/strict` and import the compiled
+output from `dist/`, so build first:
+
+```bash
+cd plugin
+./node_modules/.bin/tsc -p tsconfig.json
+node --test test/*.test.mjs
+```
+
+Run one file with `node --test test/integration.test.mjs`. The reusable fake
+proxy lives in `test/helpers/fake-proxy.mjs`.
