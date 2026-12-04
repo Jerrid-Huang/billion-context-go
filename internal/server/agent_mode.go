@@ -102,23 +102,22 @@ func (s *Server) lookupRetained(scope string) *retainedTurn {
 func (s *Server) waitRetained(scope string) *retainedTurn {
 	deadline := time.Now().Add(agentCallWaitTimeout)
 	waiting := false
-	for {
-		if s.inflightCount(scope) == 0 {
-			s.retainedMu.Lock()
-			entry, ok := s.retained[scope]
-			s.retainedMu.Unlock()
-			if ok && entry != nil && time.Now().Before(entry.expires) {
-				return entry
-			}
-		} else if !waiting {
+	for s.inflightCount(scope) > 0 {
+		if !waiting {
 			waiting = true
-			s.logf("[agent] scope=%s waiting for the response to finish", scope)
+			s.logf("[agent] scope=%s parked until the response finishes", scope)
 		}
 		if !time.Now().Before(deadline) {
 			return nil
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	if waiting {
+		// The handler's deferred touchRetained runs right after it returns, so
+		// give the window a moment to re-arm before reading it.
+		time.Sleep(50 * time.Millisecond)
+	}
+	return s.lookupRetained(scope)
 }
 
 // retainedCount reports how many views the endpoint can still serve.
@@ -166,8 +165,10 @@ func (s *Server) servePluginTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unknown tool " + jsonString(tool)})
 		return
 	}
+	// A call that lands while the conversation still requests upstream is parked
+	// and served after the switch, with the view the finished request retained.
 	entry := s.lookupRetained(scope)
-	if entry == nil {
+	if s.inflightCount(scope) > 0 {
 		entry = s.waitRetained(scope)
 	}
 	if entry == nil {
