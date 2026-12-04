@@ -2,8 +2,16 @@ package server
 
 import (
 	"sort"
+	"sync"
 	"time"
 )
+
+// scopeLock is the per-conversation ACP write lock. count tracks holders plus
+// waiters so the map entry disappears once nobody needs it.
+type scopeLock struct {
+	mu    sync.Mutex
+	count int
+}
 
 // laneName is the console's label for a wire lane.
 func laneName(lane laneKind) string {
@@ -48,6 +56,38 @@ func (s *Server) endInflight(id int64) {
 	s.inflightMu.Unlock()
 }
 
+// lockScope serializes the ACP calls of one conversation. A call processing the
+// context is a write lock: another call for the same scope queues behind it,
+// and the console reports the scope as in flight while it is held.
+func (s *Server) lockScope(scope string) func() {
+	s.acpMu.Lock()
+	if s.acpLocks == nil {
+		s.acpLocks = make(map[string]*scopeLock)
+		s.acpBusy = make(map[string]time.Time)
+	}
+	lock, ok := s.acpLocks[scope]
+	if !ok {
+		lock = &scopeLock{}
+		s.acpLocks[scope] = lock
+	}
+	lock.count++
+	if _, busy := s.acpBusy[scope]; !busy {
+		s.acpBusy[scope] = time.Now()
+	}
+	s.acpMu.Unlock()
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		s.acpMu.Lock()
+		lock.count--
+		if lock.count == 0 {
+			delete(s.acpLocks, scope)
+			delete(s.acpBusy, scope)
+		}
+		s.acpMu.Unlock()
+	}
+}
+
 // inflightCount reports how many requests inside the pipeline belong to a
 // scope; the emergency table shows it next to the job.
 func (s *Server) inflightCount(scope string) int {
@@ -85,6 +125,18 @@ func (s *Server) requestsReport() []map[string]any {
 		})
 	}
 	s.inflightMu.Unlock()
+	s.acpMu.Lock()
+	for scope, started := range s.acpBusy {
+		busy[scope] = true
+		out = append(out, map[string]any{
+			"scope":      scope,
+			"lane":       "acp",
+			"state":      "acp",
+			"started":    started,
+			"ageSeconds": int(now.Sub(started).Seconds()),
+		})
+	}
+	s.acpMu.Unlock()
 	if s.agentEnabled() {
 		window := s.agentRetention()
 		s.retainedMu.Lock()

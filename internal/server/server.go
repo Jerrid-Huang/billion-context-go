@@ -134,9 +134,14 @@ type Server struct {
 	contextTarget    atomic.Int64
 	// inflight lists the model requests currently inside the pipeline so the
 	// console can show them next to the emergency jobs.
-	inflightMu   sync.Mutex
-	inflight     map[int64]inflightEntry
-	inflightID   atomic.Int64
+	inflightMu sync.Mutex
+	inflight   map[int64]inflightEntry
+	inflightID atomic.Int64
+	// acpMu guards the per-conversation ACP locks: an ACP call processing a
+	// context is a write lock for it, and acpBusy feeds the console.
+	acpMu        sync.Mutex
+	acpLocks     map[string]*scopeLock
+	acpBusy      map[string]time.Time
 	settingsPath string
 	settingsMu   sync.Mutex
 	retainedMu   sync.Mutex

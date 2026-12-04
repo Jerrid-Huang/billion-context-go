@@ -165,6 +165,10 @@ func (s *Server) servePluginTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unknown tool " + jsonString(tool)})
 		return
 	}
+	// One ACP call at a time per conversation: a second call queues behind the
+	// first, and the console shows the scope as in flight while it waits.
+	unlock := s.lockScope(scope)
+	defer unlock()
 	// A call that lands while the conversation still requests upstream is parked
 	// and served after the switch, with the view the finished request retained.
 	entry := s.lookupRetained(scope)

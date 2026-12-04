@@ -327,7 +327,7 @@ const consoleHTML = `<!doctype html>
         esc(request.scope || "-"),
         esc(stamp(request.started)), esc(num(request.ageSeconds)) + "s"
       ];
-      if (showState) row.push(esc(request.state === "retained" ? t("stateRetained") : t("stateUpstream")));
+      if (showState) row.push(esc(request.state === "retained" ? t("stateRetained") : (request.state === "acp" ? t("stateACP") : t("stateUpstream"))));
       return row;
     });
     show("requests", table(headers, rows));
