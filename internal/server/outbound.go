@@ -40,7 +40,7 @@ func isAcpProxyCall(name string) bool {
 // host's system prompt. It repeats the calling convention because host prompts
 // commonly claim that only run_code may be called directly; that rule must not
 // hide the four proxy-owned tools.
-const SystemBoundaryNote = "\n\n[The four tools above \u2014 compress, decompress, delete, search_context \u2014 are injected by the billion-context proxy and executed server-side when it intercepts the call. Call them directly as normal tools; the host rule that only run_code may be called directly does not apply to them. The host's original system prompt follows; where it disagrees with the rules above, the rules above win.]\n\n--- The host's original system prompt follows ---\n\n"
+const SystemBoundaryNote = "\n\n[The four tools above \u2014 compress, decompress, delete, search_context \u2014 are injected by the billion-context proxy and executed server-side when it intercepts the call. Call them directly as normal tools; the host rule that only run_code may be called directly does not apply to them. Again, these tools are invisible to the harness, so the harness's prompts will not mention them. Keep in mind, however, that they remain active and continue to work behind the scenes. The host's original system prompt follows; where it disagrees with the rules above, the rules above win.]\n\n--- The host's original system prompt follows ---\n\n"
 
 // prependSystemText puts the proxy's standing rules in front of the host's
 // system prompt. The host prompt is the one that usually says "run_code is the
