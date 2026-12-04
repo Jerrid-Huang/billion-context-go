@@ -17,6 +17,7 @@ import (
 // loop can rebuild the assistant message it must send back on the next round.
 type streamingBlock struct {
 	index     int
+	local     int // client-visible index, assigned once per visible block
 	kind      string
 	id        string
 	name      string
@@ -143,12 +144,246 @@ func sseWriteRaw(w http.ResponseWriter, flusher http.Flusher, event string, data
 	}
 }
 
+// anthropicStreamRound is the outcome of one streamed upstream round.
+type anthropicStreamRound struct {
+	messageID   string
+	model       string
+	usage       jsonkit.RawMessage
+	blocks      []*streamingBlock
+	acpCalls    []acpCall
+	clientTool  bool
+	finishRaw   []byte
+	finishEvent string
+	messageSeen bool
+	complete    bool
+	aborted     bool
+	readErr     error
+	synthetic   string
+}
+
+// readAnthropicStreamRound forwards one upstream round's visible content to the
+// client as it arrives, suppresses proxy-owned tool calls, and reports what the
+// round contained. emitStart is false for continuation rounds so the client sees
+// a single message_start for the whole exchange.
+func (s *Server) readAnthropicStreamRound(w http.ResponseWriter, flusher http.Flusher, resp *http.Response, match func(string) bool, emitStart bool, nextLocal *int) anthropicStreamRound {
+	round := anthropicStreamRound{}
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		// Some compatible providers ignore stream=true. Treat their JSON body as
+		// one already-finished round and re-frame its blocks as SSE.
+		raw, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			round.readErr = readErr
+			return round
+		}
+		var message upstreamMessage
+		if err := jsonkit.Unmarshal(raw, &message); err != nil {
+			round.readErr = err
+			return round
+		}
+		round.messageSeen = true
+		round.complete = true
+		round.messageID = message.ID
+		round.model = message.Model
+		round.usage = message.Usage
+		round.synthetic = message.StopReason
+		for _, rawBlock := range message.Content {
+			var block contentBlock
+			if err := jsonkit.Unmarshal(rawBlock, &block); err != nil {
+				continue
+			}
+			if block.Type == "tool_use" && acpName(match, block.Name) {
+				round.acpCalls = append(round.acpCalls, acpCall{ID: block.ID, Name: block.Name, Input: block.Input})
+				continue
+			}
+			if block.Type == "tool_use" {
+				round.clientTool = true
+			}
+			emitOneBlock(w, flusher, *nextLocal, block, rawBlock)
+			*nextLocal = *nextLocal + 1
+		}
+		return round
+	}
+
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	byIndex := map[int]*streamingBlock{}
+	blocks := make([]*streamingBlock, 0, 4)
+	for {
+		event, data, readErr := readSSEEvent(reader)
+		if readErr != nil {
+			round.readErr = readErr
+			break
+		}
+		if event == "" && len(data) == 0 {
+			continue
+		}
+		switch event {
+		case "message_start":
+			var payload struct {
+				Message struct {
+					ID    string             `json:"id"`
+					Model string             `json:"model"`
+					Usage jsonkit.RawMessage `json:"usage"`
+				} `json:"message"`
+			}
+			_ = jsonkit.Unmarshal(data, &payload)
+			round.messageID = payload.Message.ID
+			round.model = payload.Message.Model
+			if len(payload.Message.Usage) > 0 {
+				round.usage = payload.Message.Usage
+			}
+			round.messageSeen = true
+			if emitStart {
+				sseWriteRaw(w, flusher, event, data)
+			}
+		case "content_block_start":
+			var payload map[string]jsonkit.RawMessage
+			if err := jsonkit.Unmarshal(data, &payload); err != nil {
+				continue
+			}
+			block := newStreamingBlock(payload, match)
+			byIndex[block.index] = block
+			blocks = append(blocks, block)
+			if block.acp {
+				continue
+			}
+			block.local = *nextLocal
+			*nextLocal = *nextLocal + 1
+			payload["index"] = mustJSON(block.local)
+			sseWrite(w, flusher, event, rawMapToPayload(payload))
+		case "content_block_delta":
+			var payload map[string]jsonkit.RawMessage
+			if err := jsonkit.Unmarshal(data, &payload); err != nil {
+				continue
+			}
+			var index int
+			_ = jsonkit.Unmarshal(payload["index"], &index)
+			block := byIndex[index]
+			if block == nil {
+				continue
+			}
+			var delta struct {
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				Thinking    string `json:"thinking"`
+				Signature   string `json:"signature"`
+				PartialJSON string `json:"partial_json"`
+			}
+			_ = jsonkit.Unmarshal(payload["delta"], &delta)
+			switch delta.Type {
+			case "text_delta":
+				block.text.WriteString(delta.Text)
+			case "thinking_delta":
+				block.thinking.WriteString(delta.Thinking)
+			case "signature_delta":
+				block.signature.WriteString(delta.Signature)
+			case "input_json_delta":
+				block.input.WriteString(delta.PartialJSON)
+			}
+			if block.acp {
+				continue
+			}
+			payload["index"] = mustJSON(block.local)
+			sseWrite(w, flusher, event, rawMapToPayload(payload))
+		case "content_block_stop":
+			var payload map[string]jsonkit.RawMessage
+			if err := jsonkit.Unmarshal(data, &payload); err != nil {
+				continue
+			}
+			var index int
+			_ = jsonkit.Unmarshal(payload["index"], &index)
+			block := byIndex[index]
+			if block == nil {
+				continue
+			}
+			if block.acp {
+				round.acpCalls = append(round.acpCalls, acpCall{ID: block.id, Name: block.name, Input: block.rawInput()})
+				continue
+			}
+			if block.kind == "tool_use" {
+				round.clientTool = true
+			}
+			payload["index"] = mustJSON(block.local)
+			sseWrite(w, flusher, event, rawMapToPayload(payload))
+		case "message_delta":
+			round.finishEvent = event
+			round.finishRaw = append([]byte(nil), data...)
+			var payload struct {
+				Usage jsonkit.RawMessage `json:"usage"`
+			}
+			if err := jsonkit.Unmarshal(data, &payload); err == nil && len(payload.Usage) > 0 {
+				round.usage = mergeUsage(round.usage, payload.Usage)
+			}
+		case "message_stop":
+			round.complete = true
+		case "ping":
+			sseWriteRaw(w, flusher, event, data)
+		case "error":
+			sseWriteRaw(w, flusher, event, data)
+			round.aborted = true
+			round.blocks = blocks
+			return round
+		default:
+			sseWriteRaw(w, flusher, event, data)
+		}
+		if round.complete {
+			break
+		}
+	}
+	round.blocks = blocks
+	return round
+}
+
+// acpName reports whether name is one of the proxy-owned tool names.
+func acpName(match func(string) bool, name string) bool {
+	return match != nil && name != "" && match(name)
+}
+
+// sseError emits an in-stream error event; once the SSE response has started
+// the status line is fixed, so protocol-level errors are the only way out.
+func sseError(w http.ResponseWriter, flusher http.Flusher, kind, message string) {
+	frame, _ := jsonkit.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": kind, "message": message}})
+	sseWriteRaw(w, flusher, "error", frame)
+}
+
+// usageOutputTokens reads output_tokens from a usage object.
+func usageOutputTokens(raw jsonkit.RawMessage) int64 {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0
+	}
+	var payload struct {
+		OutputTokens int64 `json:"output_tokens"`
+	}
+	if jsonkit.Unmarshal(raw, &payload) != nil {
+		return 0
+	}
+	return payload.OutputTokens
+}
+
+// withOutputTokens reports the final round's prompt usage with the output
+// tokens summed over every round, which is what the client consumed in total.
+// Input and cache fields stay those of the last request: summing them would
+// inflate the context size the client uses for its own budgeting.
+func withOutputTokens(raw jsonkit.RawMessage, total int64) jsonkit.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return mustJSON(map[string]any{"output_tokens": total})
+	}
+	payload := map[string]jsonkit.RawMessage{}
+	if jsonkit.Unmarshal(raw, &payload) != nil {
+		return raw
+	}
+	payload["output_tokens"] = mustJSON(total)
+	encoded, err := jsonkit.Marshal(payload)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
 // serveAnthropicStream relays a native Anthropic SSE response. Visible blocks
-// are forwarded as they arrive; ACP tool_use blocks are swallowed so the proxy
-// can execute them and continue the exchange. Once a round asks for ACP work,
-// later rounds are buffered (non-streaming) and appended to the same client
-// message, which keeps the visible transcript identical to the non-streaming
-// loop.
+// are forwarded the moment they arrive and proxy-owned tool_use blocks are
+// swallowed so the proxy can execute them and continue the exchange. Every
+// round is streamed and every round's visible content is forwarded immediately,
+// so the client never sees a delayed burst at the end.
 func (s *Server) serveAnthropicStream(w http.ResponseWriter, r *http.Request, rawBody map[string]jsonkit.RawMessage, system jsonkit.RawMessage, tools []jsonkit.RawMessage, messages []anthropic.AnthropicWireMessage, cacheControls map[string]jsonkit.RawMessage, turn *preparedTurn) {
 	if s.asyncEmergency && s.emergencyBusy(w, turn) {
 		return
@@ -203,24 +438,6 @@ func (s *Server) serveAnthropicStream(w http.ResponseWriter, r *http.Request, ra
 		relayBytes(w, resp.StatusCode, resp.Header, body)
 		return
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		// Some compatible providers ignore stream=true. Re-frame their JSON
-		// response as SSE so the client still receives a well-formed stream.
-		body, readErr := io.ReadAll(resp.Body)
-		if readErr != nil {
-			writeError(w, http.StatusBadGateway, "api_error", "failed to read upstream response")
-			return
-		}
-		var message upstreamMessage
-		if err := jsonkit.Unmarshal(body, &message); err != nil {
-			writeError(w, http.StatusBadGateway, "api_error", "invalid upstream response")
-			return
-		}
-		writeSSE(w, message)
-		s.recordUsage("anthropic", message.Usage)
-		return
-	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -228,245 +445,120 @@ func (s *Server) serveAnthropicStream(w http.ResponseWriter, r *http.Request, ra
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 
-	reader := bufio.NewReaderSize(resp.Body, 64*1024)
-	var (
-		messageID   string
-		model       string
-		usage       jsonkit.RawMessage
-		messageSeen bool
-		blocks      []*streamingBlock
-		byIndex     = map[int]*streamingBlock{}
-		nextLocal   int
-		acpCalls    []acpCall
-		nonACP      bool
-		finishRaw   []byte
-		finishEvent string
-		done        bool
-	)
-
-	for !done {
-		event, data, readErr := readSSEEvent(reader)
-		if readErr != nil {
-			s.logf("[server] streaming upstream: %v", readErr)
-			// Some Anthropic-compatible upstreams send message_delta and then
-			// close the socket without message_stop. The client still needs the
-			// finish_reason, otherwise it reports "Stream ended without
-			// finish_reason". Replay the held delta and synthesize the stop.
-			if finishRaw != nil {
-				sseWriteRaw(w, flusher, finishEvent, finishRaw)
-				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-				if flusher != nil {
-					flusher.Flush()
-				}
-				s.recordUsage("anthropic", usage)
-				return
-			}
-			frame, _ := jsonkit.Marshal(map[string]any{
-				"type": "error",
-				"error": map[string]any{
-					"type":    "api_error",
-					"message": "upstream stream ended before a finish reason",
-				},
-			})
-			sseWriteRaw(w, flusher, "error", frame)
-			return
-		}
-		if event == "" && len(data) == 0 {
-			continue
-		}
-		switch event {
-		case "message_start":
-			var payload struct {
-				Message struct {
-					ID    string             `json:"id"`
-					Model string             `json:"model"`
-					Usage jsonkit.RawMessage `json:"usage"`
-				} `json:"message"`
-			}
-			_ = jsonkit.Unmarshal(data, &payload)
-			messageID = payload.Message.ID
-			model = payload.Message.Model
-			if len(payload.Message.Usage) > 0 {
-				usage = payload.Message.Usage
-			}
-			messageSeen = true
-			sseWriteRaw(w, flusher, event, data)
-		case "content_block_start":
-			var payload map[string]jsonkit.RawMessage
-			if err := jsonkit.Unmarshal(data, &payload); err != nil {
-				continue
-			}
-			block := newStreamingBlock(payload, match)
-			byIndex[block.index] = block
-			blocks = append(blocks, block)
-			if block.acp {
-				continue
-			}
-			payload["index"] = mustJSON(nextLocal)
-			nextLocal++
-			sseWrite(w, flusher, event, rawMapToPayload(payload))
-		case "content_block_delta":
-			var payload map[string]jsonkit.RawMessage
-			if err := jsonkit.Unmarshal(data, &payload); err != nil {
-				continue
-			}
-			var index int
-			_ = jsonkit.Unmarshal(payload["index"], &index)
-			block := byIndex[index]
-			if block == nil {
-				continue
-			}
-			var delta struct {
-				Type        string `json:"type"`
-				Text        string `json:"text"`
-				Thinking    string `json:"thinking"`
-				Signature   string `json:"signature"`
-				PartialJSON string `json:"partial_json"`
-			}
-			_ = jsonkit.Unmarshal(payload["delta"], &delta)
-			switch delta.Type {
-			case "text_delta":
-				block.text.WriteString(delta.Text)
-			case "thinking_delta":
-				block.thinking.WriteString(delta.Thinking)
-			case "signature_delta":
-				block.signature.WriteString(delta.Signature)
-			case "input_json_delta":
-				block.input.WriteString(delta.PartialJSON)
-			}
-			if block.acp {
-				continue
-			}
-			if local, ok := localIndexFor(blocks, block); ok && local != block.index {
-				payload["index"] = mustJSON(local)
-			}
-			sseWrite(w, flusher, event, rawMapToPayload(payload))
-		case "content_block_stop":
-			var payload map[string]jsonkit.RawMessage
-			if err := jsonkit.Unmarshal(data, &payload); err != nil {
-				continue
-			}
-			var index int
-			_ = jsonkit.Unmarshal(payload["index"], &index)
-			block := byIndex[index]
-			if block == nil {
-				continue
-			}
-			if block.acp {
-				acpCalls = append(acpCalls, acpCall{ID: block.id, Name: block.name, Input: block.rawInput()})
-				continue
-			}
-			if block.kind == "tool_use" {
-				nonACP = true
-			}
-			if local, ok := localIndexFor(blocks, block); ok && local != block.index {
-				payload["index"] = mustJSON(local)
-			}
-			sseWrite(w, flusher, event, rawMapToPayload(payload))
-		case "message_delta":
-			finishEvent, finishRaw = event, data
-			var payload struct {
-				Usage jsonkit.RawMessage `json:"usage"`
-			}
-			if err := jsonkit.Unmarshal(data, &payload); err == nil && len(payload.Usage) > 0 {
-				usage = mergeUsage(usage, payload.Usage)
-			}
-		case "message_stop":
-			done = true
-		case "ping":
-			sseWriteRaw(w, flusher, event, data)
-		case "error":
-			sseWriteRaw(w, flusher, event, data)
-			return
-		default:
-			sseWriteRaw(w, flusher, event, data)
-		}
-	}
-
-	if !messageSeen {
-		return
-	}
-	stopFrame, _ := jsonkit.Marshal(map[string]string{"type": "message_stop"})
-	if len(acpCalls) == 0 || nonACP {
-		// A mixed round carries a client tool call and ACP calls: the ACP
-		// blocks were already suppressed from the stream, so apply them
-		// before handing the client tool call back.
-		if nonACP && len(acpCalls) > 0 && turn.Flat != nil {
-			_, _ = s.applyFlatRound(turn, acpCalls)
-		}
-		if finishRaw != nil {
-			sseWriteRaw(w, flusher, finishEvent, finishRaw)
-		}
-		sseWriteRaw(w, flusher, "message_stop", stopFrame)
-		s.recordUsage("anthropic", usage)
-		return
-	}
-
-	// ACP-only round: the client has seen the visible blocks. Apply the calls
-	// and continue the same assistant message; no tool_use/tool_result pair is
-	// added to the upstream conversation.
-	s.recordUsage("anthropic", usage)
-	assistant := upstreamMessage{ID: messageID, Type: "message", Model: model, Role: "assistant", StopReason: "tool_use", Usage: usage}
-	for _, block := range blocks {
-		assistant.Content = append(assistant.Content, block.raw())
-	}
-	nextCalls := acpCalls
+	nextLocal := 0
+	var lastUsage jsonkit.RawMessage
+	var totalOutput int64
 	failedRounds := 0
-	var notes []string
-	for round := 2; ; round++ {
+	for round := 1; ; round++ {
+		res := s.readAnthropicStreamRound(w, flusher, resp, match, round == 1, &nextLocal)
+		_ = resp.Body.Close()
+		if len(res.usage) > 0 {
+			s.recordUsage("anthropic", res.usage)
+			lastUsage = res.usage
+			totalOutput += usageOutputTokens(res.usage)
+		}
+		if res.aborted {
+			return
+		}
+		if !res.messageSeen {
+			return
+		}
+		if res.readErr != nil && res.finishRaw == nil {
+			s.logf("[server] streaming upstream: %v", res.readErr)
+			sseError(w, flusher, "api_error", "upstream stream ended before a finish reason")
+			return
+		}
+		acpOnly := len(res.acpCalls) > 0 && !res.clientTool
+		if !acpOnly {
+			if res.clientTool && len(res.acpCalls) > 0 && turn.Flat != nil {
+				// A mixed round carries a client tool call and proxy-owned calls: the
+				// ACP blocks were already suppressed, so run them before handing the
+				// client tool call back.
+				_, _ = s.applyFlatRound(turn, res.acpCalls)
+			}
+			reason := res.synthetic
+			if res.finishRaw != nil {
+				var payload struct {
+					Delta struct {
+						StopReason string `json:"stop_reason"`
+					} `json:"delta"`
+				}
+				_ = jsonkit.Unmarshal(res.finishRaw, &payload)
+				if payload.Delta.StopReason != "" {
+					reason = payload.Delta.StopReason
+				}
+			}
+			if reason == "" {
+				reason = "end_turn"
+			}
+			emitMessageDelta(w, flusher, reason, withOutputTokens(lastUsage, totalOutput))
+			return
+		}
+		if round >= s.maxRounds {
+			text := fmt.Sprintf("The compression tool loop reached its %d-round limit; returning control to the client.", s.maxRounds)
+			emitOneBlock(w, flusher, nextLocal, contentBlock{Type: "text", Text: text}, nil)
+			nextLocal++
+			emitMessageDelta(w, flusher, "end_turn", withOutputTokens(lastUsage, totalOutput))
+			return
+		}
 		if turn.Flat != nil {
-			progress, roundNotes := s.applyFlatRound(turn, nextCalls)
-			notes = roundNotes
+			progress, roundNotes := s.applyFlatRound(turn, res.acpCalls)
 			if !progress {
 				failedRounds++
 			} else {
 				failedRounds = 0
 			}
 			if failedRounds >= acpFailureLimit {
-				frame, _ := jsonkit.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": "compression_loop_failed", "message": acpGiveUpMessage}})
-				sseWriteRaw(w, flusher, "error", frame)
+				sseError(w, flusher, "compression_loop_failed", acpGiveUpMessage)
 				return
 			}
-			turn.Notes = notes
+			turn.Notes = roundNotes
 			turn = s.refreshPreparedTurn(turn)
 			messages = s.renderAnthropicMessages(turn, cacheControls)
 		} else {
-			var results []toolResult
-			for _, call := range nextCalls {
+			assistant := upstreamMessage{ID: res.messageID, Type: "message", Model: res.model, Role: "assistant", StopReason: "tool_use", Usage: res.usage}
+			for _, block := range res.blocks {
+				assistant.Content = append(assistant.Content, block.raw())
+			}
+			results := make([]toolResult, 0, len(res.acpCalls))
+			for _, call := range res.acpCalls {
 				text, isError, image := s.executeTurnTool(call, turn)
 				results = append(results, toolResult{id: call.ID, text: text, isError: isError, image: image})
 			}
 			messages = append(messages, assistantWireMessage(assistant), toolResultWireMessage(results))
 		}
 
-		body, buildErr := buildOutboundBody(rawBody, system, tools, messages)
-		if buildErr != nil {
-			s.logf("[server] build loop body: %v", buildErr)
-			return
-		}
-		resp, reqErr := s.postUpstream(r, body)
-		if reqErr != nil {
-			s.logf("[server] loop upstream: %v", reqErr)
-			return
-		}
-		bodyBytes, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			s.logf("[server] read loop upstream: %v", readErr)
-			return
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			if s.asyncEmergency && emergencyStatus(resp.StatusCode, bodyBytes) {
+		// Post the next round as a stream: the client keeps receiving visible
+		// content as the model produces it, including after ACP work.
+		for {
+			body, buildErr := buildOutboundBodyStream(rawBody, system, tools, messages)
+			if buildErr != nil {
+				s.logf("[server] build loop body: %v", buildErr)
+				sseError(w, flusher, "api_error", "failed to build outbound request")
+				return
+			}
+			nextResp, reqErr := s.postUpstream(r, body)
+			if reqErr != nil {
+				s.logf("[server] loop upstream: %v", reqErr)
+				sseError(w, flusher, "api_error", "upstream request failed")
+				return
+			}
+			if nextResp.StatusCode >= 200 && nextResp.StatusCode < 300 {
+				resp = nextResp
+				break
+			}
+			errBody, _ := io.ReadAll(nextResp.Body)
+			_ = nextResp.Body.Close()
+			if s.asyncEmergency && emergencyStatus(nextResp.StatusCode, errBody) {
 				started := s.startAnthropicEmergencyJob(r, turn, rawBody, system, cacheControls, utf8.RuneCount(body))
 				message := "context is too long; emergency compression is running in the background; retry after 60 seconds"
 				if !started {
 					message = "an equivalent request is already being emergency-compressed; retry after 30 seconds"
 				}
-				frame, _ := jsonkit.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": message}})
-				sseWriteRaw(w, flusher, "error", frame)
+				sseError(w, flusher, "invalid_request_error", message)
 				return
 			}
-			if isContextOverflow(resp.StatusCode, bodyBytes) && overflowAttempts < overflowRetryLimit {
+			if isContextOverflow(nextResp.StatusCode, errBody) && overflowAttempts < overflowRetryLimit {
 				updated, applied, oerr := s.anthropicOverflowCompress(r, turn, rawBody, system, cacheControls, utf8.RuneCount(body))
 				if oerr != nil {
 					s.logf("[overflow] compress failed: %v", oerr)
@@ -477,37 +569,9 @@ func (s *Server) serveAnthropicStream(w http.ResponseWriter, r *http.Request, ra
 					continue
 				}
 			}
-			sseWriteRaw(w, flusher, "error", bodyBytes)
+			sseWriteRaw(w, flusher, "error", errBody)
 			return
 		}
-		var message upstreamMessage
-		if err := jsonkit.Unmarshal(bodyBytes, &message); err != nil {
-			s.logf("[server] decode loop upstream: %v", err)
-			return
-		}
-		s.recordUsage("anthropic", message.Usage)
-		calls := findACPCalls(message.Content, match)
-		clientTool := hasNonACPToolUse(message.Content, match)
-		if clientTool || len(calls) == 0 {
-			if clientTool && len(calls) > 0 && turn.Flat != nil {
-				_, _ = s.applyFlatRound(turn, calls)
-			}
-			nextLocal = emitBlockContinuation(w, flusher, message, nextLocal, calls)
-			reason := message.StopReason
-			if reason == "" {
-				reason = "end_turn"
-			}
-			emitMessageDelta(w, flusher, reason, message.Usage)
-			return
-		}
-		if round >= s.maxRounds {
-			message = limitResponse(message, s.maxRounds)
-			nextLocal = emitBlockContinuation(w, flusher, message, nextLocal, nil)
-			emitMessageDelta(w, flusher, "end_turn", message.Usage)
-			return
-		}
-		nextCalls = calls
-		assistant = message
 	}
 }
 
@@ -516,22 +580,6 @@ func (b *streamingBlock) rawInput() jsonkit.RawMessage {
 		return jsonkit.RawMessage(b.input.String())
 	}
 	return jsonkit.RawMessage("{}")
-}
-
-// localIndexFor returns the client-facing index for a block. Visible blocks are
-// numbered in start order; suppressed ACP blocks do not consume an index.
-func localIndexFor(blocks []*streamingBlock, target *streamingBlock) (int, bool) {
-	local := 0
-	for _, block := range blocks {
-		if block.acp {
-			continue
-		}
-		if block == target {
-			return local, true
-		}
-		local++
-	}
-	return 0, false
 }
 
 func mergeUsage(base, extra jsonkit.RawMessage) jsonkit.RawMessage {
@@ -565,27 +613,6 @@ func rawMapToPayload(raw map[string]jsonkit.RawMessage) map[string]any {
 func mustJSON(value any) jsonkit.RawMessage {
 	encoded, _ := jsonkit.Marshal(value)
 	return encoded
-}
-
-// emitBlockContinuation appends a buffered non-streaming message to the SSE
-// stream that is already open, skipping ACP tool calls.
-func emitBlockContinuation(w http.ResponseWriter, flusher http.Flusher, message upstreamMessage, next int, calls []acpCall) int {
-	skip := map[string]bool{}
-	for _, call := range calls {
-		skip[call.ID] = true
-	}
-	for _, raw := range message.Content {
-		var block contentBlock
-		if err := jsonkit.Unmarshal(raw, &block); err != nil {
-			continue
-		}
-		if block.Type == "tool_use" && skip[block.ID] {
-			continue
-		}
-		emitOneBlock(w, flusher, next, block, raw)
-		next++
-	}
-	return next
 }
 
 func emitOneBlock(w http.ResponseWriter, flusher http.Flusher, index int, block contentBlock, raw jsonkit.RawMessage) {

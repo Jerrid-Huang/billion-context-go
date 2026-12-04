@@ -31,6 +31,10 @@ type responsesStreamRun struct {
 	lastResponse map[string]jsonkit.RawMessage
 	output       []jsonkit.RawMessage
 	isACP        func(string) bool
+
+	// suppressCreated drops response.created and response.in_progress from
+	// upstream rounds after the first, which already opened the response.
+	suppressCreated bool
 }
 
 func newResponsesStreamRun(stream *responsesSSE, isACP func(string) bool) *responsesStreamRun {
@@ -95,7 +99,9 @@ func (run *responsesStreamRun) handle(event string, data []byte) {
 				run.created = response
 			}
 		}
-		run.stream.send(event, responsesRawPayload(payload))
+		if !run.suppressCreated {
+			run.stream.send(event, responsesRawPayload(payload))
+		}
 	case "response.output_item.added":
 		upstream, ok := responsesEventIndex(payload)
 		if !ok {
@@ -352,6 +358,8 @@ func (s *Server) startResponsesStream(w http.ResponseWriter, isACP func(string) 
 
 // serveResponsesStream mirrors the Responses API streaming protocol, holding
 // proxy-owned function calls back and continuing the same client response.
+// Every round is requested as a stream, so visible items are forwarded as they
+// arrive instead of being replayed from a buffered body.
 func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, rawBody map[string]jsonkit.RawMessage, tools []jsonkit.RawMessage, turn *preparedTurn, projection responses.ResponsesProjection, head []jsonkit.RawMessage) {
 	match := s.acpMatcher(turn)
 	overflowAttempts := 0
@@ -423,20 +431,23 @@ func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, ra
 	}
 
 	run := s.startResponsesStream(w, match)
-	reader := newBufioReader(upstream.Body)
-	for {
-		event, data, readErr := readSSEEvent(reader)
-		if readErr != nil {
-			break
+	consumeRound := func() {
+		reader := newBufioReader(upstream.Body)
+		for {
+			event, data, readErr := readSSEEvent(reader)
+			if readErr != nil {
+				break
+			}
+			if event == "" && string(data) == "[DONE]" {
+				break
+			}
+			run.handle(event, data)
 		}
-		if event == "" && string(data) == "[DONE]" {
-			break
-		}
-		run.handle(event, data)
+		run.finishOutput()
+		s.recordResponsesUsage(run.lastResponse)
 	}
-	run.finishOutput()
-	s.recordResponsesUsage(run.lastResponse)
 
+	consumeRound()
 	if run.created == nil {
 		run.created = map[string]jsonkit.RawMessage{
 			"id":     mustRawJSON("resp_billion_context"),
@@ -445,6 +456,7 @@ func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, ra
 		}
 		run.stream.send("response.created", map[string]any{"type": "response.created", "response": run.created})
 	}
+	run.suppressCreated = true
 
 	calls, clientTool := s.responsesACPCalls(run.output, match)
 	if clientTool || len(calls) == 0 {
@@ -493,26 +505,30 @@ func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, ra
 	}
 
 	for round := 2; ; round++ {
-		run.resetRound()
-		loopBody, buildErr := buildResponsesOutboundBody(rawBody, responsesItemsJSON(items), tools, false)
-		if buildErr != nil {
-			run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "failed to build upstream request"}})
-			return
-		}
-		loopResp, reqErr := s.postUpstreamPath(r, loopBody, wirePath(r, responsesUpstreamPath))
-		if reqErr != nil {
-			run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "upstream request failed"}})
-			return
-		}
-		responseBody, readErr := io.ReadAll(loopResp.Body)
-		_ = loopResp.Body.Close()
-		if readErr != nil {
-			run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "failed to read upstream response"}})
-			return
-		}
-		if loopResp.StatusCode < 200 || loopResp.StatusCode >= 300 {
+		overflowAttempts = 0
+		for {
+			loopBody, buildErr := buildResponsesOutboundBody(rawBody, responsesItemsJSON(items), tools, true)
+			if buildErr != nil {
+				run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "failed to build upstream request"}})
+				return
+			}
+			loopResp, reqErr := s.postUpstreamPath(r, loopBody, wirePath(r, responsesUpstreamPath))
+			if reqErr != nil {
+				run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "upstream request failed"}})
+				return
+			}
+			if loopResp.StatusCode >= 200 && loopResp.StatusCode < 300 {
+				upstream = loopResp
+				break
+			}
+			responseBody, readErr := io.ReadAll(loopResp.Body)
+			_ = loopResp.Body.Close()
+			if readErr != nil {
+				run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "failed to read upstream response"}})
+				return
+			}
 			if s.asyncEmergency && emergencyStatus(loopResp.StatusCode, responseBody) {
-				started, startErr := s.startResponsesEmergencyJob(r, turn, rawBody, utf8.RuneCount(loopBody))
+				started, startErr := s.startResponsesEmergencyJob(r, turn, rawBody, len(loopBody))
 				if startErr != nil {
 					run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": startErr.Error()}})
 					return
@@ -540,17 +556,12 @@ func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, ra
 			run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": string(responseBody)}})
 			return
 		}
-		var envelope responsesEnvelope
-		if err := jsonkit.Unmarshal(responseBody, &envelope); err != nil {
-			run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "invalid upstream response"}})
-			return
-		}
-		var response map[string]jsonkit.RawMessage
-		_ = jsonkit.Unmarshal(responseBody, &response)
-		s.recordResponsesUsage(response)
-		nextCalls, nextClient := s.responsesACPCalls(envelope.Output, match)
+		run.resetRound()
+		consumeRound()
+		_ = upstream.Body.Close()
+		nextCalls, nextClient := s.responsesACPCalls(run.output, match)
 		if !nextClient && len(nextCalls) > 0 && round < s.maxRounds {
-			run.emitRound(envelope.Output, false, true)
+			run.emitRound(run.output, true, true)
 			if turn.Flat != nil {
 				progress, roundNotes := s.applyFlatRound(turn, nextCalls)
 				if !progress {
@@ -574,7 +585,7 @@ func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, ra
 				headLen = len(head)
 				continue
 			}
-			items = append(items, envelope.Output...)
+			items = append(items, run.output...)
 			for _, call := range nextCalls {
 				text, _, image := s.executeTurnTool(call, turn)
 				items = append(items, responsesFunctionCallOutput(toolResult{id: call.ID, text: text}))
@@ -584,16 +595,12 @@ func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, ra
 			}
 			continue
 		}
-		if nextClient && len(nextCalls) > 0 && turn.Flat != nil {
+		hideACP := nextClient && len(nextCalls) > 0 && turn.Flat != nil
+		if hideACP {
 			_, _ = s.applyFlatRound(turn, nextCalls)
-			run.emitRound(envelope.Output, false, true)
-		} else {
-			run.emitRound(envelope.Output, false, false)
 		}
-		if len(response) > 0 {
-			run.lastResponse = response
-		}
+		run.emitRound(run.output, true, hideACP)
 		run.complete()
-		break
+		return
 	}
 }

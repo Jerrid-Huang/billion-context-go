@@ -77,9 +77,20 @@ func (g *googleStreamWriter) end() {
 	}
 }
 
+// googleStreamRound is the client-visible view of one upstream round.
+type googleStreamRound struct {
+	calls      []acpCall
+	clientTool bool
+	parts      []google.GooglePart
+	tail       []byte
+	seen       bool
+	compat     bool
+}
+
 // serveGoogleStream relays a native Gemini stream. Visible parts are forwarded
 // as they arrive; ACP functionCall parts are removed so the proxy can execute
-// them and continue in the same client response.
+// them and continue in the same client response. Every round is requested as a
+// stream, so visible content never has to be replayed from a buffer.
 func (s *Server) serveGoogleStream(w http.ResponseWriter, r *http.Request, rawBody map[string]jsonkit.RawMessage, contents []google.GoogleContent, clientSystem, staticSystem string, model string, upstreamPath, upstreamQuery string, turn *preparedTurn) {
 	match := s.acpMatcher(turn)
 	streamPath := googleStreamUpstreamPath(upstreamPath)
@@ -132,120 +143,92 @@ func (s *Server) serveGoogleStream(w http.ResponseWriter, r *http.Request, rawBo
 
 	writer := newGoogleStreamWriter(w, altSSE)
 	writer.start()
-
-	var (
-		calls      []acpCall
-		clientTool bool
-		roundParts []google.GooglePart
-		heldTail   []byte
-	)
-	consume := func(data []byte) {
-		if len(strings.TrimSpace(string(data))) == 0 {
-			return
-		}
-		out, chunkCalls, chunkClient, parts, tail, parseErr := googleStreamChunk(data, match)
-		if parseErr != nil {
-			writer.frame(data)
-			return
-		}
-		if chunkClient {
-			clientTool = true
-		}
-		calls = append(calls, chunkCalls...)
-		roundParts = append(roundParts, parts...)
-		if tail {
-			if len(out) > 0 {
-				heldTail = out
-			}
-			return
-		}
-		writer.frame(out)
-	}
-
-	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		reader := newBufioReader(resp.Body)
-		for {
-			_, data, readErr := readSSEEvent(reader)
-			if readErr != nil {
-				break
-			}
-			if string(data) == "[DONE]" {
-				break
-			}
-			consume(data)
-		}
-	} else {
-		body, _ := io.ReadAll(resp.Body)
-		var chunks []jsonkit.RawMessage
-		if err := jsonkit.Unmarshal(body, &chunks); err != nil {
-			writer.frame(body)
-			writer.end()
-			return
-		}
-		for _, chunk := range chunks {
-			consume(chunk)
-		}
-	}
-
-	s.recordGoogleUsage(heldTail)
-	if clientTool || len(calls) == 0 {
-		if clientTool && len(calls) > 0 && turn.Flat != nil {
-			_, _ = s.applyFlatRound(turn, calls)
-		}
-		writer.frame(heldTail)
-		writer.end()
-		return
-	}
-
 	failedRounds := 0
-	if turn.Flat != nil {
-		progress, roundNotes := s.applyFlatRound(turn, calls)
-		if !progress {
-			failedRounds++
-		}
-		if failedRounds >= acpFailureLimit {
-			frame, _ := jsonkit.Marshal(map[string]any{"error": map[string]any{"code": 500, "message": acpGiveUpMessage, "status": "INTERNAL"}})
-			writer.frame(frame)
+	for round := 1; ; round++ {
+		res := s.readGoogleStreamRound(writer, resp, match)
+		_ = resp.Body.Close()
+		s.recordGoogleUsage(res.tail)
+		if res.compat {
 			writer.end()
 			return
 		}
-		turn.Notes = roundNotes
-		turn = s.refreshPreparedTurn(turn)
-		contents = google.CoreToGoogle(s.rescaleOutboundLane(turn.Messages, turn.Source, turn.Lane), model)
-		headLen = len(contents)
-	} else {
-		contents = append(contents, google.GoogleContent{Role: googleStrPtr("model"), Parts: roundParts, PartsPresent: true})
-		parts := make([]google.GooglePart, 0, len(calls))
-		for _, call := range calls {
-			text, _, image := s.executeTurnTool(call, turn)
-			parts = append(parts, googleFunctionResponsePart(call.Name, text))
-			if image != nil {
-				parts = append(parts, googleImagePart(image))
+		if !res.seen {
+			writer.end()
+			return
+		}
+		s.logf("[stream] google round=%d calls=%d client_tool=%v tail_bytes=%d", round, len(res.calls), res.clientTool, len(res.tail))
+		if res.clientTool || len(res.calls) == 0 {
+			if res.clientTool && len(res.calls) > 0 && turn.Flat != nil {
+				_, _ = s.applyFlatRound(turn, res.calls)
 			}
+			writer.frame(res.tail)
+			writer.end()
+			return
 		}
-		contents = append(contents, google.GoogleContent{Role: googleStrPtr("user"), Parts: parts, PartsPresent: true})
-	}
+		if round >= s.maxRounds {
+			limited, limitErr := googleLimitResponse(s.maxRounds)
+			if limitErr != nil {
+				writer.end()
+				return
+			}
+			writer.frame(limited)
+			writer.end()
+			return
+		}
+		if turn.Flat != nil {
+			progress, roundNotes := s.applyFlatRound(turn, res.calls)
+			if !progress {
+				failedRounds++
+			} else {
+				failedRounds = 0
+			}
+			if failedRounds >= acpFailureLimit {
+				frame, _ := jsonkit.Marshal(map[string]any{"error": map[string]any{"code": 500, "message": acpGiveUpMessage, "status": "INTERNAL"}})
+				writer.frame(frame)
+				writer.end()
+				return
+			}
+			turn.Notes = roundNotes
+			turn = s.refreshPreparedTurn(turn)
+			contents = google.CoreToGoogle(s.rescaleOutboundLane(turn.Messages, turn.Source, turn.Lane), model)
+			headLen = len(contents)
+		} else {
+			contents = append(contents, google.GoogleContent{Role: googleStrPtr("model"), Parts: res.parts, PartsPresent: true})
+			parts := make([]google.GooglePart, 0, len(res.calls))
+			for _, call := range res.calls {
+				text, _, image := s.executeTurnTool(call, turn)
+				parts = append(parts, googleFunctionResponsePart(call.Name, text))
+				if image != nil {
+					parts = append(parts, googleImagePart(image))
+				}
+			}
+			contents = append(contents, google.GoogleContent{Role: googleStrPtr("user"), Parts: parts, PartsPresent: true})
+		}
 
-	for round := 2; ; round++ {
-		body, buildErr := s.buildGoogleOutboundBody(rawBody, contents, clientSystem, staticSystem, turn.PluginMode)
-		if buildErr != nil {
-			s.logf("[server] build google loop body: %v", buildErr)
-			writer.end()
-			return
-		}
-		loopResp, reqErr := s.postUpstreamPathQuery(r, body, upstreamPath, upstreamQuery)
-		if reqErr != nil {
-			s.logf("[server] google loop upstream: %v", reqErr)
-			writer.end()
-			return
-		}
-		respBody, readErr := io.ReadAll(loopResp.Body)
-		_ = loopResp.Body.Close()
-		if readErr != nil {
-			writer.end()
-			return
-		}
-		if loopResp.StatusCode < 200 || loopResp.StatusCode >= 300 {
+		overflowAttempts = 0
+		for {
+			body, buildErr := s.buildGoogleOutboundBody(rawBody, contents, clientSystem, staticSystem, turn.PluginMode)
+			if buildErr != nil {
+				s.logf("[server] build google loop body: %v", buildErr)
+				writer.end()
+				return
+			}
+			loopResp, reqErr := s.postUpstreamPathQuery(r, body, streamPath, streamQuery)
+			if reqErr != nil {
+				s.logf("[server] google loop upstream: %v", reqErr)
+				writer.end()
+				return
+			}
+			if loopResp.StatusCode >= 200 && loopResp.StatusCode < 300 {
+				resp = loopResp
+				break
+			}
+			respBody, readErr := io.ReadAll(loopResp.Body)
+			_ = loopResp.Body.Close()
+			if readErr != nil {
+				writer.end()
+				return
+			}
 			if s.asyncEmergency && emergencyStatus(loopResp.StatusCode, respBody) {
 				started := s.startGoogleEmergencyJob(r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(body))
 				message := "context is too long; emergency compression is running in the background; retry after 60 seconds"
@@ -274,57 +257,64 @@ func (s *Server) serveGoogleStream(w http.ResponseWriter, r *http.Request, rawBo
 			writer.end()
 			return
 		}
-		s.recordGoogleUsage(respBody)
-		content, nextCalls, nextClient, inspectErr := s.inspectGoogleResponse(respBody, match)
-		if inspectErr != nil || nextClient || len(nextCalls) == 0 {
-			if inspectErr == nil && nextClient && len(nextCalls) > 0 && turn.Flat != nil {
-				_, _ = s.applyFlatRound(turn, nextCalls)
-				respBody = stripGoogleACPParts(respBody, match)
-			}
-			writer.frame(respBody)
-			break
-		}
-		if round >= s.maxRounds {
-			limited, limitErr := googleLimitResponse(s.maxRounds)
-			if limitErr != nil {
-				writer.end()
-				return
-			}
-			writer.frame(limited)
-			break
-		}
-		if turn.Flat != nil {
-			progress, roundNotes := s.applyFlatRound(turn, nextCalls)
-			if !progress {
-				failedRounds++
-			} else {
-				failedRounds = 0
-			}
-			if failedRounds >= acpFailureLimit {
-				frame, _ := jsonkit.Marshal(map[string]any{"error": map[string]any{"code": 500, "message": acpGiveUpMessage, "status": "INTERNAL"}})
-				writer.frame(frame)
-				writer.end()
-				return
-			}
-			turn.Notes = roundNotes
-			turn = s.refreshPreparedTurn(turn)
-			contents = google.CoreToGoogle(s.rescaleOutboundLane(turn.Messages, turn.Source, turn.Lane), model)
-			headLen = len(contents)
-			continue
-		}
-
-		contents = append(contents, googleContentForReplay(content))
-		responseParts := make([]google.GooglePart, 0, len(nextCalls))
-		for _, call := range nextCalls {
-			text, _, image := s.executeTurnTool(call, turn)
-			responseParts = append(responseParts, googleFunctionResponsePart(call.Name, text))
-			if image != nil {
-				responseParts = append(responseParts, googleImagePart(image))
-			}
-		}
-		contents = append(contents, google.GoogleContent{Role: googleStrPtr("user"), Parts: responseParts, PartsPresent: true})
 	}
-	writer.end()
+}
+
+// readGoogleStreamRound reads one upstream Gemini round, forwarding the
+// client-visible parts as they arrive. ACP functionCall parts are collected
+// instead of written, and the finish/usage chunk is held for the final round.
+func (s *Server) readGoogleStreamRound(writer *googleStreamWriter, resp *http.Response, match func(string) bool) googleStreamRound {
+	var round googleStreamRound
+	consume := func(data []byte) {
+		if len(strings.TrimSpace(string(data))) == 0 {
+			return
+		}
+		round.seen = true
+		out, chunkCalls, chunkClient, parts, tail, parseErr := googleStreamChunk(data, match)
+		if parseErr != nil {
+			writer.frame(data)
+			return
+		}
+		if chunkClient {
+			round.clientTool = true
+		}
+		round.calls = append(round.calls, chunkCalls...)
+		round.parts = append(round.parts, parts...)
+		if tail {
+			if len(out) > 0 {
+				round.tail = out
+			}
+			return
+		}
+		writer.frame(out)
+	}
+
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		reader := newBufioReader(resp.Body)
+		for {
+			_, data, readErr := readSSEEvent(reader)
+			if readErr != nil {
+				break
+			}
+			if string(data) == "[DONE]" {
+				break
+			}
+			consume(data)
+		}
+		return round
+	}
+	body, _ := io.ReadAll(resp.Body)
+	var chunks []jsonkit.RawMessage
+	if err := jsonkit.Unmarshal(body, &chunks); err != nil {
+		writer.frame(body)
+		round.seen = true
+		round.compat = true
+		return round
+	}
+	for _, chunk := range chunks {
+		consume(chunk)
+	}
+	return round
 }
 
 // googleStreamChunk removes ACP functionCall parts from one Gemini chunk. It

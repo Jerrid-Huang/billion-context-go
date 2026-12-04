@@ -30,7 +30,7 @@ type openAIStreamState struct {
 	text    strings.Builder
 	calls   map[int]*openAIStreamCall
 	acp     map[int]bool
-	last    int
+	local   map[int]int
 }
 
 func (st *openAIStreamState) ordered() []openAIUpstreamToolCall {
@@ -67,9 +67,47 @@ func (st *openAIStreamState) hasNonACP() bool {
 	return false
 }
 
+// localOf maps an upstream tool_call index onto the client-visible index space,
+// which keeps counting across the rounds of one completion.
+func (st *openAIStreamState) localOf(index int, next *int) int {
+	if st.local == nil {
+		st.local = map[int]int{}
+	}
+	if local, ok := st.local[index]; ok {
+		return local
+	}
+	local := *next
+	*next = *next + 1
+	st.local[index] = local
+	return local
+}
+
+// openAIStreamHeader is the completion identity repeated by every forwarded
+// chunk. Rounds after the first reuse the identity of round one.
+type openAIStreamHeader struct {
+	id      string
+	model   string
+	created int64
+	known   bool
+}
+
+// openAIStreamRound is the client-visible view of one upstream round.
+type openAIStreamRound struct {
+	text       string
+	ordered    []openAIUpstreamToolCall
+	acpCalls   []acpCall
+	clientTool bool
+	finish     string
+	usage      jsonkit.RawMessage
+	seen       bool
+	compat     bool
+	readErr    error
+}
+
 // serveOpenAIStream relays a native chat.completion.chunk stream. Visible text
 // is forwarded immediately; ACP tool_call fragments are swallowed so the proxy
-// can execute them and continue the same completion.
+// can execute them and continue the same completion. Every round is requested
+// as a stream, so visible content never has to be replayed from a buffer.
 func (s *Server) serveOpenAIStream(w http.ResponseWriter, r *http.Request, req *openai.OpenAIRequestBody, rawBody map[string]jsonkit.RawMessage, messages []openai.OpenAIMessage, tools []jsonkit.RawMessage, turn *preparedTurn, systemText string) {
 	match := s.acpMatcher(turn)
 	headLen := len(messages)
@@ -129,43 +167,232 @@ func (s *Server) serveOpenAIStream(w http.ResponseWriter, r *http.Request, req *
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Del("Content-Length")
 	flusher, _ := w.(http.Flusher)
-	writeRaw := func(data []byte) {
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", strings.TrimSpace(string(data)))
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	writeDone := func() {
+	w.WriteHeader(http.StatusOK)
+
+	end := func() {
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
+	fail := func(payload string) {
+		openAIStreamSendRaw(w, flusher, []byte(payload))
+		end()
+	}
 
-	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		buffered, _ := io.ReadAll(resp.Body)
-		var parsed openAIUpstreamResponse
-		if err := jsonkit.Unmarshal(buffered, &parsed); err != nil || len(parsed.Choices) == 0 {
-			writeRaw(buffered)
-			writeDone()
+	header := openAIStreamHeader{}
+	nextToolIndex := 0
+	failedRounds := 0
+	for round := 1; ; round++ {
+		res := s.readOpenAIStreamRound(w, flusher, resp, match, &header, round == 1, &nextToolIndex)
+		_ = resp.Body.Close()
+		if len(res.usage) > 0 {
+			s.recordUsage("openai", res.usage)
+		}
+		if res.compat {
+			end()
 			return
 		}
-		message := parsed.Choices[0].Message
-		s.recordUsage("openai", parsed.Usage)
-		s.writeOpenAIStream(w, req, parsed, openAIContentText(message.Content), message.ToolCalls, message.FunctionCall)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
+		if res.readErr != nil {
+			s.logf("[stream] round=%d read: %v", round, res.readErr)
+		}
+		if !res.seen {
+			return
+		}
+		if header.id == "" {
+			header.id = fmt.Sprintf("chatcmpl-%d", header.created)
+		}
+		callNames := make([]string, 0, len(res.ordered))
+		for _, call := range res.ordered {
+			callNames = append(callNames, call.Function.Name)
+		}
+		acpNames := make([]string, 0, len(res.acpCalls))
+		for _, call := range res.acpCalls {
+			acpNames = append(acpNames, call.Name)
+		}
+		s.logf("[stream] round=%d calls=%d call_names=%v acp_calls=%d acp_names=%v client_tool=%v finish=%q", round, len(res.ordered), callNames, len(res.acpCalls), acpNames, res.clientTool, res.finish)
+		if len(res.acpCalls) == 0 || res.clientTool {
+			if res.clientTool && len(res.acpCalls) > 0 && turn.Flat != nil {
+				// Mixed round: proxy-owned calls were suppressed from the streamed
+				// chunks already; run them before ending the completion.
+				_, _ = s.applyFlatRound(turn, res.acpCalls)
+			}
+			s.writeOpenAIStreamFinish(w, flusher, header, res.finish, res.usage)
+			return
+		}
+		if round >= s.maxRounds {
+			limitText := fmt.Sprintf("The compression tool loop reached its %d-round limit; returning control to the client.", s.maxRounds)
+			openAIStreamSend(w, flusher, openAIChunk(header, map[string]any{"content": limitText}, nil))
+			s.writeOpenAIStreamFinish(w, flusher, header, "stop", res.usage)
+			return
+		}
+		if turn.Flat != nil {
+			progress, roundNotes := s.applyFlatRound(turn, res.acpCalls)
+			if !progress {
+				failedRounds++
+			} else {
+				failedRounds = 0
+			}
+			if failedRounds >= acpFailureLimit {
+				fail(`{"error":{"type":"compression_loop_failed","message":"` + acpGiveUpMessage + `"}}`)
+				return
+			}
+			turn.Notes = roundNotes
+			messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, len(messages))
+		} else {
+			results := make([]string, 0, len(res.acpCalls))
+			images := make([]*toolImage, 0, len(res.acpCalls))
+			for _, call := range res.acpCalls {
+				text, failed, image := s.executeTurnTool(call, turn)
+				preview := text
+				if len(preview) > 160 {
+					preview = preview[:160] + "..."
+				}
+				s.logf("[stream] tool=%s failed=%v result_bytes=%d preview=%q", call.Name, failed, len(text), preview)
+				results = append(results, text)
+				images = append(images, image)
+			}
+			messages = append(messages, openAIUpstreamAssistantEcho(res.ordered, res.text))
+			for i, call := range res.ordered {
+				text := ""
+				if i < len(results) {
+					text = results[i]
+				}
+				messages = append(messages, openai.OpenAIMessage{Role: "tool", ToolCallID: call.ID, Content: openAIStringContent(text)})
+			}
+			for i, image := range images {
+				if image != nil && i < len(results) {
+					messages = append(messages, openAIImageCarrier(results[i], image))
+				}
+			}
+		}
 
-	state := &openAIStreamState{calls: map[int]*openAIStreamCall{}, acp: map[int]bool{}, last: -1}
+		overflowAttempts = 0
+		for {
+			messages = openai.HardenAssistantContent(messages)
+			if freshHead, freshTurn := s.rerenderOpenAIHead(turn, systemText); len(freshHead) > 0 && headLen <= len(messages) {
+				tail := append([]openai.OpenAIMessage(nil), messages[headLen:]...)
+				messages = append(freshHead, tail...)
+				headLen = len(freshHead)
+				*turn = *freshTurn
+			}
+			body, buildErr := openai.EncodeRequestBody(rawBody, messages, tools, true)
+			if buildErr != nil {
+				s.logf("[server] build loop body: %v", buildErr)
+				fail(`{"error":{"message":"failed to build outbound request"}}`)
+				return
+			}
+			loopResp, reqErr := s.postUpstreamPath(r, body, wirePath(r, openAIChatPath))
+			if reqErr != nil {
+				s.logf("[server] loop upstream: %v", reqErr)
+				fail(`{"error":{"message":"upstream request failed"}}`)
+				return
+			}
+			if loopResp.StatusCode >= 200 && loopResp.StatusCode < 300 {
+				resp = loopResp
+				break
+			}
+			buffered, readErr := io.ReadAll(loopResp.Body)
+			_ = loopResp.Body.Close()
+			if readErr != nil {
+				fail(`{"error":{"message":"upstream read failed"}}`)
+				return
+			}
+			if s.asyncEmergency && emergencyStatus(loopResp.StatusCode, buffered) {
+				started := s.startOpenAIEmergencyJob(r, turn, rawBody, systemText, len(body))
+				message := "context is too long; emergency compression is running in the background; retry after 60 seconds"
+				if !started {
+					message = "an equivalent request is already being emergency-compressed; retry after 30 seconds"
+				}
+				fail(`{"error":{"type":"context_length_exceeded","message":"` + message + `"}}`)
+				return
+			}
+			if isContextOverflow(loopResp.StatusCode, buffered) && overflowAttempts < 3 {
+				applied, oerr := s.openAIOverflowCompress(r, turn, rawBody, systemText, len(body))
+				if oerr != nil {
+					s.logf("[overflow] scope=%s status=%d failed: %v", turn.Scope, loopResp.StatusCode, oerr)
+				} else if applied {
+					overflowAttempts++
+					messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, headLen)
+					continue
+				}
+			}
+			openAIStreamSendRaw(w, flusher, buffered)
+			end()
+			return
+		}
+	}
+}
+
+// readOpenAIStreamRound reads one upstream round of a chat.completion.chunk
+// stream and forwards its client-visible parts as they arrive. ACP tool_call
+// fragments are collected instead of written, and the finish reason plus usage
+// are held back for the round that ends the completion.
+func (s *Server) readOpenAIStreamRound(w http.ResponseWriter, flusher http.Flusher, resp *http.Response, match func(string) bool, header *openAIStreamHeader, first bool, nextToolIndex *int) openAIStreamRound {
+	var round openAIStreamRound
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		buffered, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			round.readErr = readErr
+			return round
+		}
+		var parsed openAIUpstreamResponse
+		if err := jsonkit.Unmarshal(buffered, &parsed); err != nil || len(parsed.Choices) == 0 {
+			openAIStreamSendRaw(w, flusher, buffered)
+			round.seen = true
+			round.compat = true
+			return round
+		}
+		if !header.known {
+			header.id, header.model, header.created = parsed.ID, parsed.Model, parsed.Created
+			header.known = parsed.ID != "" || parsed.Model != ""
+		}
+		if header.id == "" {
+			header.id = fmt.Sprintf("chatcmpl-%d", header.created)
+		}
+		round.seen = true
+		choice := parsed.Choices[0]
+		message := choice.Message
+		round.text = openAIContentText(message.Content)
+		round.finish = choice.FinishReason
+		round.usage = parsed.Usage
+		if round.text != "" {
+			openAIStreamSend(w, flusher, openAIChunk(*header, map[string]any{"role": "assistant", "content": round.text}, nil))
+		}
+		for i, call := range message.ToolCalls {
+			round.ordered = append(round.ordered, call)
+			if match != nil && match(call.Function.Name) {
+				round.acpCalls = append(round.acpCalls, acpCall{ID: call.ID, Name: call.Function.Name, Input: openAIArguments(call.Function.Arguments)})
+				continue
+			}
+			round.clientTool = true
+			openAIStreamSend(w, flusher, openAIToolCallChunk(*header, i, call))
+		}
+		if message.FunctionCall != nil {
+			legacy := openAIUpstreamToolCall{Function: openAIUpstreamFunction{Name: message.FunctionCall.Name, Arguments: message.FunctionCall.Arguments}}
+			round.ordered = append(round.ordered, legacy)
+			if match != nil && match(legacy.Function.Name) {
+				round.acpCalls = append(round.acpCalls, acpCall{Name: legacy.Function.Name, Input: openAIArguments(legacy.Function.Arguments)})
+			} else {
+				round.clientTool = true
+				openAIStreamSend(w, flusher, openAIChunk(*header, map[string]any{"function_call": map[string]any{
+					"name": legacy.Function.Name, "arguments": legacy.Function.Arguments,
+				}}, nil))
+			}
+		}
+		return round
+	}
+
+	state := &openAIStreamState{calls: map[int]*openAIStreamCall{}, acp: map[int]bool{}}
 	var heldFinish []byte
 	var heldUsage []byte
-	finished := false
-
 	reader := bufio.NewReaderSize(resp.Body, 64*1024)
-	for !finished {
+	for {
 		_, data, readErr := readSSEEvent(reader)
 		if readErr != nil {
+			if readErr != io.EOF {
+				round.readErr = readErr
+			}
 			break
 		}
 		trimmed := strings.TrimSpace(string(data))
@@ -177,13 +404,15 @@ func (s *Server) serveOpenAIStream(w http.ResponseWriter, r *http.Request, req *
 		}
 		var chunk map[string]jsonkit.RawMessage
 		if err := jsonkit.Unmarshal(data, &chunk); err != nil {
-			writeRaw(data)
+			openAIStreamSendRaw(w, flusher, data)
+			round.seen = true
 			continue
 		}
-		if state.id == "" {
-			_ = jsonkit.Unmarshal(chunk["id"], &state.id)
-			_ = jsonkit.Unmarshal(chunk["model"], &state.model)
-			_ = jsonkit.Unmarshal(chunk["created"], &state.created)
+		if !header.known {
+			_ = jsonkit.Unmarshal(chunk["id"], &header.id)
+			_ = jsonkit.Unmarshal(chunk["model"], &header.model)
+			_ = jsonkit.Unmarshal(chunk["created"], &header.created)
+			header.known = header.id != "" || header.model != ""
 		}
 		if usage, ok := chunk["usage"]; ok && len(usage) > 0 && string(usage) != "null" {
 			heldUsage = append([]byte(nil), data...)
@@ -193,6 +422,7 @@ func (s *Server) serveOpenAIStream(w http.ResponseWriter, r *http.Request, req *
 		if len(choices) == 0 {
 			continue
 		}
+		round.seen = true
 		choice := choices[0]
 		if reason, ok := choice["finish_reason"]; ok && len(reason) > 0 && string(reason) != "null" {
 			heldFinish = append([]byte(nil), data...)
@@ -207,6 +437,16 @@ func (s *Server) serveOpenAIStream(w http.ResponseWriter, r *http.Request, req *
 		}
 		var toolCalls []map[string]jsonkit.RawMessage
 		_ = jsonkit.Unmarshal(delta["tool_calls"], &toolCalls)
+		if len(toolCalls) == 0 {
+			// The chunk that ends the round is held back: the client must only
+			// see one finish reason, on the round that ends the completion.
+			if reason, ok := choice["finish_reason"]; ok && len(reason) > 0 && string(reason) != "null" {
+				continue
+			}
+			forwardOpenAIChunk(w, flusher, chunk, *header, first)
+			continue
+		}
+		kept := make([]map[string]jsonkit.RawMessage, 0, len(toolCalls))
 		for _, fragment := range toolCalls {
 			var index int
 			_ = jsonkit.Unmarshal(fragment["index"], &index)
@@ -234,226 +474,129 @@ func (s *Server) serveOpenAIStream(w http.ResponseWriter, r *http.Request, req *
 				state.acp[index] = match(name)
 			}
 			call.arguments.WriteString(arguments)
-			state.last = index
+			if verdict, known := state.acp[index]; known && verdict {
+				continue
+			}
+			fragment["index"] = mustJSON(state.localOf(index, nextToolIndex))
+			kept = append(kept, fragment)
 		}
-		if len(toolCalls) > 0 {
-			index := state.last
-			verdict, known := state.acp[index]
-			if !known {
-				verdict = false
-			}
-			if !verdict {
-				writeRaw(data)
-			}
+		if len(kept) == 0 {
 			continue
 		}
-		if len(delta) > 0 {
-			writeRaw(data)
+		delta["tool_calls"] = mustJSON(kept)
+		choice["delta"] = mustJSON(delta)
+		choices[0] = choice
+		chunk["choices"] = mustJSON(choices)
+		forwardOpenAIChunk(w, flusher, chunk, *header, first)
+	}
+	round.text = state.text.String()
+	round.ordered = state.ordered()
+	round.acpCalls = openAIAcpCallsFromStream(state)
+	round.clientTool = state.hasNonACP()
+	round.finish = openAIStreamFinishReason(heldFinish)
+	round.usage = openAIStreamUsage(heldUsage)
+	return round
+}
+
+// forwardOpenAIChunk re-encodes one upstream chunk, rewriting the completion
+// identity on rounds after the first so the client sees one completion.
+func forwardOpenAIChunk(w http.ResponseWriter, flusher http.Flusher, chunk map[string]jsonkit.RawMessage, header openAIStreamHeader, first bool) {
+	if !first {
+		if header.id != "" {
+			chunk["id"] = mustJSON(header.id)
+		}
+		if header.model != "" {
+			chunk["model"] = mustJSON(header.model)
+		}
+		if header.created != 0 {
+			chunk["created"] = mustJSON(header.created)
 		}
 	}
-
-	if state.id == "" {
+	encoded, err := jsonkit.Marshal(chunk)
+	if err != nil {
 		return
 	}
-	calls := openAIAcpCallsFromStream(state)
-	allACP := len(calls) > 0
-	for index := range state.calls {
-		if !state.acp[index] && state.calls[index].name != "" {
-			allACP = false
-		}
-	}
-	s.recordUsage("openai", openAIStreamUsage(heldUsage))
-	allNames := make([]string, 0, len(state.calls))
-	for index := range state.calls {
-		if name := state.calls[index].name; name != "" {
-			allNames = append(allNames, name)
-		}
-	}
-	callNames := make([]string, 0, len(calls))
-	for _, call := range calls {
-		callNames = append(callNames, call.Name)
-	}
-	s.logf("[stream] calls=%d all_names=%v acp_calls=%d acp_names=%v all_acp=%v", len(state.calls), allNames, len(calls), callNames, allACP)
-	if !allACP {
-		if len(calls) > 0 && turn.Flat != nil {
-			// Mixed round: proxy-owned calls were suppressed from the streamed
-			// chunks already; run them before replaying the rest.
-			_, _ = s.applyFlatRound(turn, calls)
-		}
-		if len(heldFinish) > 0 {
-			writeRaw(heldFinish)
-		}
-		if len(heldUsage) > 0 && string(heldUsage) != string(heldFinish) {
-			writeRaw(heldUsage)
-		}
-		writeDone()
+	openAIStreamSendRaw(w, flusher, encoded)
+}
+
+// openAIStreamSend writes one data frame of the relayed SSE stream.
+func openAIStreamSend(w http.ResponseWriter, flusher http.Flusher, payload any) {
+	data, err := jsonkit.Marshal(payload)
+	if err != nil {
 		return
 	}
+	openAIStreamSendRaw(w, flusher, data)
+}
 
-	failedRounds := 0
-	if turn.Flat != nil {
-		progress, roundNotes := s.applyFlatRound(turn, calls)
-		if !progress {
-			failedRounds++
-		}
-		if failedRounds >= acpFailureLimit {
-			writeRaw([]byte(`{"error":{"type":"compression_loop_failed","message":"` + acpGiveUpMessage + `"}}`))
-			writeDone()
-			return
-		}
-		turn.Notes = roundNotes
-		messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, len(messages))
-	} else {
-		results := make([]string, 0, len(calls))
-		images := make([]*toolImage, 0, len(calls))
-		for _, call := range calls {
-			text, failed, image := s.executeTurnTool(call, turn)
-			preview := text
-			if len(preview) > 160 {
-				preview = preview[:160] + "..."
+func openAIStreamSendRaw(w http.ResponseWriter, flusher http.Flusher, data []byte) {
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", strings.TrimSpace(string(data)))
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// openAIChunk builds one chat.completion.chunk frame around a delta.
+func openAIChunk(header openAIStreamHeader, delta map[string]any, finish any) map[string]any {
+	id := header.id
+	if id == "" {
+		id = fmt.Sprintf("chatcmpl-%d", header.created)
+	}
+	return map[string]any{
+		"id": id, "object": "chat.completion.chunk", "created": header.created, "model": header.model,
+		"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
+	}
+}
+
+func openAIToolCallChunk(header openAIStreamHeader, index int, call openAIUpstreamToolCall) map[string]any {
+	kind := call.Type
+	if kind == "" {
+		kind = "function"
+	}
+	return openAIChunk(header, map[string]any{"tool_calls": []any{map[string]any{
+		"index": index, "id": call.ID, "type": kind,
+		"function": map[string]any{"name": call.Function.Name, "arguments": call.Function.Arguments},
+	}}}, nil)
+}
+
+// writeOpenAIStreamFinish closes the completion once the last round is known.
+func (s *Server) writeOpenAIStreamFinish(w http.ResponseWriter, flusher http.Flusher, header openAIStreamHeader, reason string, usage jsonkit.RawMessage) {
+	if reason == "" {
+		reason = "stop"
+	}
+	openAIStreamSend(w, flusher, openAIChunk(header, map[string]any{}, reason))
+	if len(usage) > 0 && string(usage) != "null" {
+		var usagePayload map[string]any
+		if jsonkit.Unmarshal(usage, &usagePayload) == nil {
+			id := header.id
+			if id == "" {
+				id = fmt.Sprintf("chatcmpl-%d", header.created)
 			}
-			s.logf("[stream] tool=%s failed=%v result_bytes=%d preview=%q", call.Name, failed, len(text), preview)
-			results = append(results, text)
-			images = append(images, image)
-		}
-		messages = append(messages, openAIUpstreamAssistantEcho(state.ordered(), state.text.String()))
-		for i, call := range state.ordered() {
-			text := ""
-			if i < len(results) {
-				text = results[i]
-			}
-			messages = append(messages, openai.OpenAIMessage{Role: "tool", ToolCallID: call.ID, Content: openAIStringContent(text)})
-		}
-		for i, image := range images {
-			if image != nil && i < len(results) {
-				messages = append(messages, openAIImageCarrier(results[i], image))
-			}
+			openAIStreamSend(w, flusher, map[string]any{
+				"id": id, "object": "chat.completion.chunk", "created": header.created, "model": header.model,
+				"choices": []any{}, "usage": usagePayload,
+			})
 		}
 	}
-
-	overflowAttempts = 0
-	for round := 2; ; {
-		messages = openai.HardenAssistantContent(messages)
-		if freshHead, freshTurn := s.rerenderOpenAIHead(turn, systemText); len(freshHead) > 0 && headLen <= len(messages) {
-			tail := append([]openai.OpenAIMessage(nil), messages[headLen:]...)
-			messages = append(freshHead, tail...)
-			headLen = len(freshHead)
-			*turn = *freshTurn
-		}
-		body, buildErr := openai.EncodeRequestBody(rawBody, messages, tools, false)
-		if buildErr != nil {
-			s.logf("[server] build loop body: %v", buildErr)
-			return
-		}
-		loopResp, reqErr := s.postUpstreamPath(r, body, wirePath(r, openAIChatPath))
-		if reqErr != nil {
-			s.logf("[server] loop upstream: %v", reqErr)
-			writeRaw([]byte(`{"error":{"message":"upstream request failed"}}`))
-			writeDone()
-			return
-		}
-		buffered, readErr := io.ReadAll(loopResp.Body)
-		_ = loopResp.Body.Close()
-		if readErr != nil {
-			writeRaw([]byte(`{"error":{"message":"upstream read failed"}}`))
-			writeDone()
-			return
-		}
-		if loopResp.StatusCode < 200 || loopResp.StatusCode >= 300 {
-			if s.asyncEmergency && emergencyStatus(loopResp.StatusCode, buffered) {
-				started := s.startOpenAIEmergencyJob(r, turn, rawBody, systemText, len(body))
-				message := "context is too long; emergency compression is running in the background; retry after 60 seconds"
-				if !started {
-					message = "an equivalent request is already being emergency-compressed; retry after 30 seconds"
-				}
-				writeRaw([]byte(`{"error":{"type":"context_length_exceeded","message":"` + message + `"}}`))
-				writeDone()
-				return
-			}
-			if isContextOverflow(loopResp.StatusCode, buffered) && overflowAttempts < 3 {
-				applied, oerr := s.openAIOverflowCompress(r, turn, rawBody, systemText, len(body))
-				if oerr != nil {
-					s.logf("[overflow] scope=%s status=%d failed: %v", turn.Scope, loopResp.StatusCode, oerr)
-				} else if applied {
-					overflowAttempts++
-					messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, headLen)
-					continue
-				}
-			}
-			writeRaw(buffered)
-			writeDone()
-			return
-		}
-		var parsed openAIUpstreamResponse
-		if err := jsonkit.Unmarshal(buffered, &parsed); err != nil || len(parsed.Choices) == 0 {
-			writeRaw(buffered)
-			writeDone()
-			return
-		}
-		s.recordUsage("openai", parsed.Usage)
-		choice := parsed.Choices[0]
-		message := choice.Message
-		nextCalls, nextClient := openAIToolCallSplit(message, match)
-		if len(nextCalls) == 0 || nextClient {
-			if nextClient && len(nextCalls) > 0 && turn.Flat != nil {
-				_, _ = s.applyFlatRound(turn, nextCalls)
-			}
-			writeOpenAIContinuation(w, flusher, state.id, state.model, state.created, openAIContentText(message.Content), filterOpenAIClientToolCalls(message.ToolCalls, match), choice.FinishReason, parsed.Usage)
-			return
-		}
-		if round >= s.maxRounds {
-			limitText := fmt.Sprintf("The compression tool loop reached its %d-round limit; returning control to the client.", s.maxRounds)
-			writeOpenAIContinuation(w, flusher, state.id, state.model, state.created, limitText, nil, "stop", parsed.Usage)
-			return
-		}
-		if turn.Flat != nil {
-			progress, roundNotes := s.applyFlatRound(turn, nextCalls)
-			if !progress {
-				failedRounds++
-			} else {
-				failedRounds = 0
-			}
-			if failedRounds >= acpFailureLimit {
-				writeRaw([]byte(`{"error":{"type":"compression_loop_failed","message":"` + acpGiveUpMessage + `"}}`))
-				writeDone()
-				return
-			}
-			turn.Notes = roundNotes
-			messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, len(messages))
-			round++
-			continue
-		}
-
-		roundResults := make([]string, 0, len(nextCalls))
-		roundImages := make([]*toolImage, 0, len(nextCalls))
-		for _, call := range nextCalls {
-			text, _, image := s.executeTurnTool(call, turn)
-			roundResults = append(roundResults, text)
-			roundImages = append(roundImages, image)
-		}
-		messages = append(messages, openAIAssistantEcho(message))
-		if len(message.ToolCalls) > 0 {
-			for i, call := range message.ToolCalls {
-				text := ""
-				if i < len(roundResults) {
-					text = roundResults[i]
-				}
-				messages = append(messages, openai.OpenAIMessage{Role: "tool", ToolCallID: call.ID, Content: openAIStringContent(text)})
-			}
-		} else if message.FunctionCall != nil {
-			text := ""
-			if len(roundResults) > 0 {
-				text = roundResults[0]
-			}
-			messages = append(messages, openai.OpenAIMessage{Role: "function", Name: message.FunctionCall.Name, Content: openAIStringContent(text)})
-		}
-		for i, image := range roundImages {
-			if image != nil && i < len(roundResults) {
-				messages = append(messages, openAIImageCarrier(roundResults[i], image))
-			}
-		}
-		round++
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
 	}
+}
+
+// openAIStreamFinishReason pulls the finish reason out of the chunk that held it.
+func openAIStreamFinishReason(chunk jsonkit.RawMessage) string {
+	if len(chunk) == 0 {
+		return ""
+	}
+	var payload struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	if jsonkit.Unmarshal(chunk, &payload) != nil || len(payload.Choices) == 0 {
+		return ""
+	}
+	return payload.Choices[0].FinishReason
 }
 
 // openAIStreamUsage pulls the usage object out of the final data chunk that
@@ -488,60 +631,6 @@ func openAIAcpCallsFromStream(state *openAIStreamState) []acpCall {
 		calls = append(calls, acpCall{ID: call.id, Name: call.name, Input: jsonkit.RawMessage(arguments)})
 	}
 	return calls
-}
-
-// writeOpenAIContinuation appends a buffered completion to an already-open
-// chunk stream without repeating the assistant role chunk.
-func writeOpenAIContinuation(w http.ResponseWriter, flusher http.Flusher, id, model string, created int64, content string, toolCalls []openAIUpstreamToolCall, finishReason string, usage jsonkit.RawMessage) {
-	if id == "" {
-		id = fmt.Sprintf("chatcmpl-%d", created)
-	}
-	send := func(payload map[string]any) {
-		data, err := jsonkit.Marshal(payload)
-		if err != nil {
-			return
-		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	chunk := func(delta map[string]any, finish any) map[string]any {
-		return map[string]any{
-			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
-		}
-	}
-	if content != "" {
-		send(chunk(map[string]any{"content": content}, nil))
-	}
-	for i, call := range toolCalls {
-		kind := call.Type
-		if kind == "" {
-			kind = "function"
-		}
-		send(chunk(map[string]any{"tool_calls": []any{map[string]any{
-			"index": i, "id": call.ID, "type": kind,
-			"function": map[string]any{"name": call.Function.Name, "arguments": call.Function.Arguments},
-		}}}, nil))
-	}
-	if finishReason == "" {
-		finishReason = "stop"
-	}
-	send(chunk(map[string]any{}, finishReason))
-	if len(usage) > 0 && string(usage) != "null" {
-		var usagePayload map[string]any
-		if jsonkit.Unmarshal(usage, &usagePayload) == nil {
-			send(map[string]any{
-				"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-				"choices": []any{}, "usage": usagePayload,
-			})
-		}
-	}
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	if flusher != nil {
-		flusher.Flush()
-	}
 }
 
 func openAIUpstreamAssistantEcho(calls []openAIUpstreamToolCall, text string) openai.OpenAIMessage {

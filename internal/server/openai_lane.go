@@ -482,19 +482,6 @@ func stripOpenAIAcpToolCalls(body []byte, isACP func(string) bool) []byte {
 	return encoded
 }
 
-// filterOpenAIClientToolCalls keeps only the client-owned calls of a buffered
-// completion that is replayed to the client after a mixed round.
-func filterOpenAIClientToolCalls(calls []openAIUpstreamToolCall, isACP func(string) bool) []openAIUpstreamToolCall {
-	kept := make([]openAIUpstreamToolCall, 0, len(calls))
-	for _, call := range calls {
-		if isACP(call.Function.Name) {
-			continue
-		}
-		kept = append(kept, call)
-	}
-	return kept
-}
-
 func openAIArguments(raw string) jsonkit.RawMessage {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
