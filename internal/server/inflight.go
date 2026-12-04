@@ -69,8 +69,13 @@ func (s *Server) inflightCount(scope string) int {
 func (s *Server) requestsReport() []map[string]any {
 	now := time.Now()
 	out := []map[string]any{}
+	// A conversation that is requesting upstream has no retained row: the view
+	// it would expose is the one being replaced. The row flips to retained when
+	// the response ends and touchRetained re-arms the entry.
+	busy := make(map[string]bool, len(s.inflight))
 	s.inflightMu.Lock()
 	for _, entry := range s.inflight {
+		busy[entry.scope] = true
 		out = append(out, map[string]any{
 			"scope":      entry.scope,
 			"lane":       entry.lane,
@@ -84,7 +89,7 @@ func (s *Server) requestsReport() []map[string]any {
 		window := s.agentRetention()
 		s.retainedMu.Lock()
 		for scope, entry := range s.retained {
-			if entry == nil || now.After(entry.expires) {
+			if entry == nil || now.After(entry.expires) || busy[scope] {
 				continue
 			}
 			started := entry.expires.Add(-window)
