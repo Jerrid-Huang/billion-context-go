@@ -76,7 +76,7 @@ func (s *Server) servePluginManifest(w http.ResponseWriter, r *http.Request) {
 	payload["mode"] = s.modeName()
 	if s.agentEnabled() {
 		payload["toolEndpoint"] = pluginToolPath
-		payload["toolRetentionMs"] = s.agentRetention.Milliseconds()
+		payload["toolRetentionMs"] = s.agentRetention().Milliseconds()
 		payload["capabilities"] = map[string]any{"agentMode": true}
 	}
 	writeJSON(w, http.StatusOK, payload)

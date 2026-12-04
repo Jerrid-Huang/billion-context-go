@@ -50,7 +50,7 @@ func (s *Server) setMode(mode string) error {
 	s.retained = nil
 	s.retainedMu.Unlock()
 	if s.logf != nil {
-		s.logf("[mode] switched to %s (retention=%s)", s.modeName(), s.agentRetention)
+		s.logf("[mode] switched to %s (retention=%s)", s.modeName(), s.agentRetention())
 	}
 	return nil
 }
@@ -91,6 +91,6 @@ func (s *Server) modePayload() map[string]any {
 	return map[string]any{
 		"ok":          true,
 		"mode":        s.modeName(),
-		"retentionMs": s.agentRetention.Milliseconds(),
+		"retentionMs": s.agentRetention().Milliseconds(),
 	}
 }

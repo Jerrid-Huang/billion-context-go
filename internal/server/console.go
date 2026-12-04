@@ -52,13 +52,15 @@ const consoleHTML = `<!doctype html>
   .logview { position: relative; height: 280px; margin-top: 6px; overflow-y: auto; overflow-x: hidden; border-top: 1px solid var(--line); }
   .logrows { position: relative; }
   .logline { position: absolute; left: 0; right: 0; height: 18px; line-height: 18px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+  .settings { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .settings input { width: 12ch; padding: 2px 4px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); font: inherit; }
   a { color: var(--fg); }
 </style>
 </head>
 <body>
-<div class="bar"><h1>bili</h1><span class="meta" id="headline">-</span><button id="theme" type="button">theme: auto</button><button id="lang" type="button">Chinese</button><button id="mode" type="button" data-i18n="mode">mode</button><button id="refresh" type="button" data-i18n="refresh">refresh</button></div>
+<div class="bar"><h1>bili</h1><span class="meta" id="headline">-</span><button id="theme" type="button">theme: auto</button><button id="lang" type="button">Chinese</button><button id="mode" type="button" data-i18n="mode">mode</button><button id="settings" type="button" data-i18n="settings">settings</button><button id="refresh" type="button" data-i18n="refresh">refresh</button></div>
 <main>
-<section class="box wide"><h2 data-i18n="overview">overview</h2><div class="metrics" id="metrics">-</div></section>
+<section class="box wide"><h2 data-i18n="overview">overview</h2><div class="metrics" id="metrics">-</div></section><section class="box wide" id="settingsbox" hidden><h2 data-i18n="settings">settings</h2><div class="settings"><label><span data-i18n="agentRetention">agent retention (ms)</span> <input id="set-retention" type="number" min="1000" max="600000" step="1000"></label><label><span data-i18n="contextTarget">target K (tokens)</span> <input id="set-target" type="number" min="1024" max="4000000" step="1024"></label><button id="set-save" type="button" data-i18n="save">save</button><button id="set-cancel" type="button" data-i18n="cancel">cancel</button><span class="meta" id="set-note"></span></div></section>
 <section class="box wide"><h2 data-i18n="emergency">emergency compression</h2><div id="emergency">-</div></section>
 <section class="box wide"><h2 data-i18n="upstreams">upstreams</h2><div id="upstreams">-</div></section>
 <section class="box wide"><h2 data-i18n="logs">logs</h2><div id="loghead">-</div><div id="logview" class="logview"><div id="logrows"></div></div></section>
@@ -241,6 +243,53 @@ const consoleHTML = `<!doctype html>
     });
   }
 
+  function fillSettings() {
+    var s = view.settings || {};
+    $("set-retention").value = s.agentRetentionMs || "";
+    $("set-target").value = s.contextTarget || "";
+    $("set-note").textContent = s.path ? String(s.path) : "";
+  }
+
+  function saveSettings() {
+    var body = {
+      agentRetentionMs: Number($("set-retention").value),
+      contextTarget: Number($("set-target").value)
+    };
+    fetch("/__bili/settings", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (response) {
+      return response.json().then(function (data) {
+        if (!response.ok) throw new Error(data && data.error ? data.error : "HTTP " + response.status);
+        view.settings = data;
+        fillSettings();
+        $("set-note").textContent = t("saved") + (data.path ? " " + data.path : "");
+      });
+    }).catch(function (error) {
+      $("set-note").textContent = String(error && error.message ? error.message : error);
+    });
+  }
+
+  function toggleSettings() {
+    var box = $("settingsbox");
+    if (!box.hidden) {
+      box.hidden = true;
+      return;
+    }
+    if (view.settings) {
+      fillSettings();
+    } else {
+      get("/__bili/settings").then(function (data) {
+        view.settings = data;
+        fillSettings();
+      }).catch(function (error) {
+        $("set-note").textContent = String(error && error.message ? error.message : error);
+      });
+    }
+    box.hidden = false;
+  }
+
   function renderUpstreams() {
     if (view.errors.upstreams) { fail("upstreams", view.errors.upstreams); return; }
     var rows = ((view.upstreams || {}).upstreams || []).map(function (upstream) {
@@ -391,6 +440,9 @@ const consoleHTML = `<!doctype html>
 
   $("refresh").addEventListener("click", function () { loadAll(); });
   $("mode").addEventListener("click", switchMode);
+  $("settings").addEventListener("click", toggleSettings);
+  $("set-save").addEventListener("click", saveSettings);
+  $("set-cancel").addEventListener("click", function () { $("settingsbox").hidden = true; });
   $("theme").addEventListener("click", function () {
     setTheme(THEME === "auto" ? "light" : (THEME === "light" ? "dark" : "auto"));
   });

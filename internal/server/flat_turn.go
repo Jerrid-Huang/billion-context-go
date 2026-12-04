@@ -124,7 +124,7 @@ func (s *Server) appendContextUsage(turn *preparedTurn) {
 		} else {
 			lines = append(lines, fmt.Sprintf("[Context usage: ~%s / %s tokens (%d%%). Keep this conversation under ~%s tokens; compress consumed history once it approaches that.]",
 				formatTokenCount(turn.TokenCount), formatTokenCount(turn.ContextLimit),
-				turn.TokenCount*100/turn.ContextLimit, formatTokenCount(contextUsageTargetTokens)))
+				turn.TokenCount*100/turn.ContextLimit, formatTokenCount(s.contextTargetK())))
 		}
 	}
 	lines = append(lines, turn.Notes...)

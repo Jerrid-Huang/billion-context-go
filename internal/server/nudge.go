@@ -16,7 +16,7 @@ const nudgeOneCallHint = "\U0001f4a1 If you compress, fold the ranges you keep i
 // nudgeText renders the tail nudge for this turn, or "" when the view is under
 // the target or has nothing foldable.
 func (s *Server) nudgeText(turn *preparedTurn) string {
-	if turn == nil || turn.Flat == nil || turn.TokenCount < contextUsageTargetTokens {
+	if turn == nil || turn.Flat == nil || turn.TokenCount < s.contextTargetK() {
 		return ""
 	}
 	view := turn.Flat.View()
@@ -30,7 +30,7 @@ func (s *Server) nudgeText(turn *preparedTurn) string {
 		usage = fmt.Sprintf(" / %s tokens (%d%%)", formatTokenCount(turn.ContextLimit), turn.TokenCount*100/turn.ContextLimit)
 	}
 	fmt.Fprintf(&b, "[Context usage: ~%s%s. Target: keep the input under ~%s tokens.]\n\n",
-		formatTokenCount(turn.TokenCount), usage, formatTokenCount(contextUsageTargetTokens))
+		formatTokenCount(turn.TokenCount), usage, formatTokenCount(s.contextTargetK()))
 	b.WriteString("This is an efficiency nudge to compress early and keep context lean \u2014 not an overflow warning. A separate, stronger alert will appear if the context is actually full.\n\n")
 	b.WriteString(compressionPhilosophy)
 	b.WriteString("\n\nFoldable: any interval of the visible conversation is foldable \u2014 from any mNNNNN unit to any later mNNNNN unit, and a bNN summary may be an endpoint too. The newest visible unit (")

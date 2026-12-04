@@ -92,6 +92,25 @@ applies from the next request (retained views are dropped), and an attached
 harness plugin re-reads the manifest every few seconds, so flipping the proxy
 to `agent` registers the tools in the running harness without a restart.
 
+The `settings` button next to `mode` opens the two knobs the proxy applies
+live and stores in the user config directory (`os.UserConfigDir`:
+`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on
+macOS, `%AppData%` on Windows):
+
+```bash
+curl -s http://127.0.0.1:8787/__bili/settings
+curl -s -X POST -d '{"agentRetentionMs":30000,"contextTarget":262144}' http://127.0.0.1:8787/__bili/settings
+```
+
+- `agentRetentionMs` (1000-600000) is the agent-mode retention window: how
+  long a finished request's view stays addressable by `/__bili/plugin/tool`.
+- `contextTarget` (1024-4000000) is the token count the nudge and the trailing
+  context note ask the model to stay under (the suggested K).
+
+The file is `bili-go/settings.json` under that directory; a restart re-reads
+it, and its values outrank the config file and `BILI_AGENT_RETENTION_MS` for
+these two knobs.
+
 ## Reference
 
 This is a Go rewrite of the original

@@ -56,7 +56,7 @@ func (s *Server) retainTurn(turn *preparedTurn) {
 	if session == nil {
 		return
 	}
-	s.retained[turn.Scope] = &retainedTurn{session: session, contextLimit: turn.ContextLimit, lane: turn.Lane, expires: now.Add(s.agentRetention)}
+	s.retained[turn.Scope] = &retainedTurn{session: session, contextLimit: turn.ContextLimit, lane: turn.Lane, expires: now.Add(s.agentRetention())}
 }
 
 // touchRetained re-arms the window once the response is done: the clock starts
@@ -69,7 +69,7 @@ func (s *Server) touchRetained(scope string) {
 	s.retainedMu.Lock()
 	defer s.retainedMu.Unlock()
 	if entry, ok := s.retained[scope]; ok {
-		entry.expires = time.Now().Add(s.agentRetention)
+		entry.expires = time.Now().Add(s.agentRetention())
 	}
 }
 
@@ -132,7 +132,7 @@ func (s *Server) servePluginTool(w http.ResponseWriter, r *http.Request) {
 	}
 	entry := s.lookupRetained(scope)
 	if entry == nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no request for this conversation is retained (agent mode keeps one finished request's view for " + s.agentRetention.String() + "); send the conversation through the proxy first, or set BILI_AGENT_RETENTION_MS higher"})
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no request for this conversation is retained (agent mode keeps one finished request's view for " + s.agentRetention().String() + "); send the conversation through the proxy first, or set BILI_AGENT_RETENTION_MS higher"})
 		return
 	}
 	call := acpCall{ID: strings.TrimSpace(body.ToolCallID), Name: tool, Input: body.Args}

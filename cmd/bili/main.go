@@ -95,6 +95,18 @@ func start(args []string) error {
 		fmt.Fprintln(os.Stderr, line)
 		logs.Add(line)
 	}
+	// The console's settings file is the user's last word on the two knobs it
+	// edits: it overrides the config file and the environment, and it lives in
+	// the OS config root so a restart picks it up.
+	settingsPath := config.SettingsPath()
+	userSettings, err := config.LoadSettings(settingsPath)
+	if err != nil {
+		logf("[settings] %v", err)
+	}
+	retentionMS := runtime.AgentRetentionMS
+	if userSettings.AgentRetentionMS > 0 {
+		retentionMS = userSettings.AgentRetentionMS
+	}
 	flatBlocks, err := store.LoadUnitBlocks(ctx)
 	if err != nil {
 		return fmt.Errorf("load unit ledger: %w", err)
@@ -117,7 +129,9 @@ func start(args []string) error {
 		MessageTimestamps:    &runtime.MessageTimestamps,
 		OutputHeadroomMaxPct: runtime.OutputHeadroomMaxPct,
 		AgentMode:            runtime.AgentMode,
-		AgentRetention:       time.Duration(runtime.AgentRetentionMS) * time.Millisecond,
+		AgentRetention:       time.Duration(retentionMS) * time.Millisecond,
+		ContextTarget:        userSettings.ContextTarget,
+		SettingsPath:         settingsPath,
 		Stats:                stats,
 		StatsStore:           store,
 		FlatBlocks:           flatBlocks,

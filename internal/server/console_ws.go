@@ -117,8 +117,9 @@ func (s *Server) serveConsoleWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) consolePayload() map[string]any {
 	totals := s.stats.snapshot()
 	return map[string]any{
-		"mode":   s.modeName(),
-		"health": map[string]any{"ok": true, "version": serverVersion},
+		"mode":     s.modeName(),
+		"settings": s.settingsPayload(),
+		"health":   map[string]any{"ok": true, "version": serverVersion},
 		"stats": map[string]any{
 			"ok": true, "version": serverVersion, "totals": totals,
 			"metrics": statsMetrics(totals), "emergency": s.emergencyJobs(),

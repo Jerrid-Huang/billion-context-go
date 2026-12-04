@@ -83,6 +83,12 @@ type Options struct {
 	// AgentRetention is how long a finished request's view stays addressable by
 	// that endpoint. Zero keeps agentRetentionDefault.
 	AgentRetention time.Duration
+	// ContextTarget is the token count the nudge asks the model to stay under.
+	// Zero keeps contextUsageTargetTokens.
+	ContextTarget int
+	// SettingsPath is the per-user settings file the console writes; empty
+	// disables persistence (changes still apply to this process).
+	SettingsPath string
 }
 
 // Server is the shared compression pipeline. Wire packages only extract
@@ -121,10 +127,15 @@ type Server struct {
 	// agentMode and agentRetention back the agent-mode ACP endpoint; retained
 	// holds at most one finished request view per conversation scope. The mode is
 	// atomic because /__bili/mode switches it while lanes are serving.
-	agentMode      atomic.Bool
-	agentRetention time.Duration
-	retainedMu     sync.Mutex
-	retained       map[string]*retainedTurn
+	agentMode atomic.Bool
+	// agentRetentionNS and contextTarget are atomic because /__bili/settings
+	// rewrites them while lanes are serving.
+	agentRetentionNS atomic.Int64
+	contextTarget    atomic.Int64
+	settingsPath     string
+	settingsMu       sync.Mutex
+	retainedMu       sync.Mutex
+	retained         map[string]*retainedTurn
 }
 
 // New validates opts and builds a Server.
@@ -181,8 +192,12 @@ func New(opts Options) (*Server, error) {
 	if agentRetention <= 0 {
 		agentRetention = agentRetentionDefault
 	}
+	target := opts.ContextTarget
+	if target <= 0 {
+		target = contextUsageTargetTokens
+	}
 	server := &Server{
-		agentRetention:              agentRetention,
+		settingsPath:                opts.SettingsPath,
 		config:                      config,
 		client:                      client,
 		logf:                        logf,
@@ -204,6 +219,8 @@ func New(opts Options) (*Server, error) {
 		statsStore:                  opts.StatsStore,
 	}
 	server.agentMode.Store(opts.AgentMode)
+	server.agentRetentionNS.Store(int64(agentRetention))
+	server.contextTarget.Store(int64(target))
 	server.flatStore = newFlatStore(opts.FlatStore, logf)
 	server.flatStore.load(opts.FlatBlocks)
 	total, alive := server.flatStore.count()

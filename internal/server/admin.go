@@ -24,6 +24,8 @@ func (s *Server) ServeManagement(w http.ResponseWriter, r *http.Request) {
 		s.serveUpstreams(w, r)
 	case "/__bili/mode":
 		s.serveMode(w, r)
+	case "/__bili/settings":
+		s.serveSettings(w, r)
 	case "/__bili/ws":
 		s.serveConsoleWS(w, r)
 	case "/__bili/memory":
@@ -78,7 +80,7 @@ func (s *Server) serveStats(w http.ResponseWriter, r *http.Request) {
 		"ok":              true,
 		"version":         serverVersion,
 		"mode":            s.modeName(),
-		"modeRetentionMs": s.agentRetention.Milliseconds(),
+		"modeRetentionMs": s.agentRetention().Milliseconds(),
 		"totals":          totals,
 		"metrics":         statsMetrics(totals),
 		"emergency":       s.emergencyJobs(),
