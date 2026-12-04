@@ -47,6 +47,10 @@ export const inject = ["tools", "agents"];
  *  may simply not be started yet). */
 const RETRY_INTERVAL_MS = 10_000;
 
+/** How often a proxy-mode attachment re-reads the manifest, so a hot switch to
+ *  agent mode registers the tools without restarting the harness. */
+const MODE_POLL_MS = 5_000;
+
 export type DshAgent = {
   session?:
     | {
@@ -232,17 +236,44 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
   let active = true;
   let toolsReady = false;
 
-  const registerOnce = async (): Promise<void> => {
+  const registerOnce = async (): Promise<number> => {
     const manifest = await fetchManifest(origin, { signal: abort.signal });
-    if (!active) return;
+    if (!active) return 0;
     const count = registerManifestTools(ctx, origin, manifest);
-    if (!active) return;
+    if (!active) return count;
     toolsReady = true;
     const mode = manifest.mode === "agent" ? "agent" : "proxy";
     console.error(
       `[bili-go-native] registered ${count} tool(s) from ${origin} (mode=${mode})` +
         (mode === "agent" ? `; the harness executes them via ${manifest.toolEndpoint ?? "/__bili/plugin/tool"}` : "")
     );
+    return count;
+  };
+
+  // Proxy mode registers nothing (the proxy owns the tool loop there), so keep
+  // reading the manifest: /__bili/mode switching the proxy to agent mode then
+  // registers the tools in this live harness instead of needing a restart.
+  let watchTimer: ReturnType<typeof setInterval> | undefined;
+  const watchForAgentMode = (): void => {
+    if (!active || watchTimer !== undefined) return;
+    const poll = async (): Promise<void> => {
+      if (!active) return;
+      try {
+        const manifest = await fetchManifest(origin, { signal: abort.signal });
+        if (!active || !manifest.toolEndpoint) return;
+        const count = registerManifestTools(ctx, origin, manifest);
+        if (!active) return;
+        console.error(`[bili-go-native] mode switched to agent: registered ${count} tool(s) from ${origin}`);
+        if (watchTimer !== undefined) {
+          clearInterval(watchTimer);
+          watchTimer = undefined;
+        }
+      } catch {
+        // The proxy may be restarting; keep watching until it answers.
+      }
+    };
+    watchTimer = setInterval(() => { void poll(); }, MODE_POLL_MS);
+    watchTimer.unref?.();
   };
 
   const logRegistrationFailure = (error: unknown): void => {
@@ -256,7 +287,7 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
       await sleep(RETRY_INTERVAL_MS, abort.signal);
       if (!active) return;
       try {
-        await registerOnce();
+        if ((await registerOnce()) === 0) watchForAgentMode();
         return;
       } catch (error) {
         if (!active) return;
@@ -268,7 +299,7 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
   // First attempt runs before apply() resolves so a host that is already up
   // has its tools at boot; failures fall back to the 10s background retry.
   try {
-    await registerOnce();
+    if ((await registerOnce()) === 0) watchForAgentMode();
   } catch (error) {
     if (active) {
       logRegistrationFailure(error);
@@ -406,6 +437,10 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
     disposed = true;
     active = false;
     abort.abort();
+    if (watchTimer !== undefined) {
+      clearInterval(watchTimer);
+      watchTimer = undefined;
+    }
     restore();
   };
 

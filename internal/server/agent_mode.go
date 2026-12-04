@@ -38,7 +38,7 @@ type retainedTurn struct {
 // retainTurn publishes the prepared turn for the ACP endpoint when agent mode is
 // on. Proxy mode never stores request state.
 func (s *Server) retainTurn(turn *preparedTurn) {
-	if s == nil || !s.agentMode || turn == nil || turn.Flat == nil {
+	if s == nil || !s.agentEnabled() || turn == nil || turn.Flat == nil {
 		return
 	}
 	now := time.Now()
@@ -63,7 +63,7 @@ func (s *Server) retainTurn(turn *preparedTurn) {
 // at the end of handling, or a long stream would spend the whole window before
 // the harness could call back.
 func (s *Server) touchRetained(scope string) {
-	if s == nil || !s.agentMode || scope == "" {
+	if s == nil || !s.agentEnabled() || scope == "" {
 		return
 	}
 	s.retainedMu.Lock()
@@ -76,7 +76,7 @@ func (s *Server) touchRetained(scope string) {
 // lookupRetained returns the view retained for one scope, dropping it when the
 // window has passed.
 func (s *Server) lookupRetained(scope string) *retainedTurn {
-	if s == nil || !s.agentMode || scope == "" {
+	if s == nil || !s.agentEnabled() || scope == "" {
 		return nil
 	}
 	s.retainedMu.Lock()
@@ -101,7 +101,7 @@ func (s *Server) servePluginTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	if !s.agentMode {
+	if !s.agentEnabled() {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "agent mode is disabled: this proxy intercepts compress/decompress/delete/search_context in its wire lanes"})
 		return
 	}

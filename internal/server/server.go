@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"billioncontext/internal/acp"
@@ -118,8 +119,9 @@ type Server struct {
 	dumpMu                      sync.Mutex
 	dumped                      bool
 	// agentMode and agentRetention back the agent-mode ACP endpoint; retained
-	// holds at most one finished request view per conversation scope.
-	agentMode      bool
+	// holds at most one finished request view per conversation scope. The mode is
+	// atomic because /__bili/mode switches it while lanes are serving.
+	agentMode      atomic.Bool
 	agentRetention time.Duration
 	retainedMu     sync.Mutex
 	retained       map[string]*retainedTurn
@@ -180,7 +182,6 @@ func New(opts Options) (*Server, error) {
 		agentRetention = agentRetentionDefault
 	}
 	server := &Server{
-		agentMode:                   opts.AgentMode,
 		agentRetention:              agentRetention,
 		config:                      config,
 		client:                      client,
@@ -202,6 +203,7 @@ func New(opts Options) (*Server, error) {
 		stats:                       newStatsCounters(opts.Stats),
 		statsStore:                  opts.StatsStore,
 	}
+	server.agentMode.Store(opts.AgentMode)
 	server.flatStore = newFlatStore(opts.FlatStore, logf)
 	server.flatStore.load(opts.FlatBlocks)
 	total, alive := server.flatStore.count()

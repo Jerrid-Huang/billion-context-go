@@ -22,6 +22,8 @@ func (s *Server) ServeManagement(w http.ResponseWriter, r *http.Request) {
 		s.serveStats(w, r)
 	case "/__bili/upstreams":
 		s.serveUpstreams(w, r)
+	case "/__bili/mode":
+		s.serveMode(w, r)
 	case "/__bili/ws":
 		s.serveConsoleWS(w, r)
 	case "/__bili/memory":
@@ -73,11 +75,13 @@ func (s *Server) serveStats(w http.ResponseWriter, r *http.Request) {
 	}
 	totals := s.stats.snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"version":   serverVersion,
-		"totals":    totals,
-		"metrics":   statsMetrics(totals),
-		"emergency": s.emergencyJobs(),
+		"ok":              true,
+		"version":         serverVersion,
+		"mode":            s.modeName(),
+		"modeRetentionMs": s.agentRetention.Milliseconds(),
+		"totals":          totals,
+		"metrics":         statsMetrics(totals),
+		"emergency":       s.emergencyJobs(),
 	})
 }
 

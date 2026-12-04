@@ -73,8 +73,8 @@ func (s *Server) servePluginManifest(w http.ResponseWriter, r *http.Request) {
 		"runtimeInfoEndpoint": pluginRuntimeInfoPath,
 		"capabilities":        map[string]any{},
 	}
-	if s.agentMode {
-		payload["mode"] = "agent"
+	payload["mode"] = s.modeName()
+	if s.agentEnabled() {
 		payload["toolEndpoint"] = pluginToolPath
 		payload["toolRetentionMs"] = s.agentRetention.Milliseconds()
 		payload["capabilities"] = map[string]any{"agentMode": true}
@@ -89,7 +89,7 @@ func (s *Server) pluginManifestTools(kind string) []any {
 	// plain description: the host executes a direct call, nothing is intercepted
 	// behind the model's back. Proxy mode keeps the proxy-calling convention note.
 	note := "proxy"
-	if s.agentMode {
+	if s.agentEnabled() {
 		note = ""
 	}
 	var all []any

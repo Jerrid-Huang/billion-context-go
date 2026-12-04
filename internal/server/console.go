@@ -56,7 +56,7 @@ const consoleHTML = `<!doctype html>
 </style>
 </head>
 <body>
-<div class="bar"><h1>bili</h1><span class="meta" id="headline">-</span><button id="theme" type="button">theme: auto</button><button id="lang" type="button">Chinese</button><button id="refresh" type="button" data-i18n="refresh">refresh</button></div>
+<div class="bar"><h1>bili</h1><span class="meta" id="headline">-</span><button id="theme" type="button">theme: auto</button><button id="lang" type="button">Chinese</button><button id="mode" type="button" data-i18n="mode">mode</button><button id="refresh" type="button" data-i18n="refresh">refresh</button></div>
 <main>
 <section class="box wide"><h2 data-i18n="overview">overview</h2><div class="metrics" id="metrics">-</div></section>
 <section class="box wide"><h2 data-i18n="emergency">emergency compression</h2><div id="emergency">-</div></section>
@@ -206,6 +206,7 @@ const consoleHTML = `<!doctype html>
     if (view.errors.stats) { fail("metrics", view.errors.stats); return; }
     var totals = (view.stats || {}).totals || {};
     var cards = [
+      [t("mode"), view.mode || "-"],
       [t("requests"), compact(totals.requests)],
       [t("input"), compact(totals.inputTokens)],
       [t("cached"), compact(totals.cachedTokens)],
@@ -215,6 +216,29 @@ const consoleHTML = `<!doctype html>
       [t("compressed"), compact(totals.compressedTokens)]
     ];
     show("metrics", cards.map(function (card) { return metric(card[0], card[1]); }).join(""));
+    renderMode();
+  }
+
+  function renderMode() {
+    var button = $("mode");
+    if (button) button.textContent = t("mode") + ": " + (view.mode || "-");
+  }
+
+  function switchMode() {
+    var next = view.mode === "agent" ? "proxy" : "agent";
+    fetch("/__bili/mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: next })
+    }).then(function (response) {
+      return response.json().then(function (data) {
+        if (!response.ok) throw new Error(data && data.error ? data.error : "HTTP " + response.status);
+        view.mode = data.mode;
+        renderAll();
+      });
+    }).catch(function (error) {
+      $("headline").textContent = String(error && error.message ? error.message : error);
+    });
   }
 
   function renderUpstreams() {
@@ -366,6 +390,7 @@ const consoleHTML = `<!doctype html>
   }
 
   $("refresh").addEventListener("click", function () { loadAll(); });
+  $("mode").addEventListener("click", switchMode);
   $("theme").addEventListener("click", function () {
     setTheme(THEME === "auto" ? "light" : (THEME === "light" ? "dark" : "auto"));
   });

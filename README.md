@@ -80,6 +80,18 @@ The proxy has two ownership models for the compression tool loop:
 Select the mode with `mode: agent` in the config file or `BILI_MODE=agent`;
 tune the window with `agentRetentionMs` / `BILI_AGENT_RETENTION_MS`.
 
+The mode can also be switched while the proxy is running:
+
+```bash
+curl -s http://127.0.0.1:8787/__bili/mode                     # {"ok":true,"mode":"proxy","retentionMs":8000}
+curl -s -X POST -d '{"mode":"agent"}' http://127.0.0.1:8787/__bili/mode
+```
+
+The web console at `/__bili/` has a `mode` button that does the same. A switch
+applies from the next request (retained views are dropped), and an attached
+harness plugin re-reads the manifest every few seconds, so flipping the proxy
+to `agent` registers the tools in the running harness without a restart.
+
 ## Reference
 
 This is a Go rewrite of the original

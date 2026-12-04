@@ -245,7 +245,7 @@ func contextLimitFromRequest(r *http.Request, bodyModel string) int {
 // (a host that registered the tools but cannot execute them). Proxy mode
 // answers false for every request: there the proxy always owns the loop.
 func (s *Server) pluginModeFromRequest(r *http.Request) bool {
-	if s == nil || !s.agentMode || r == nil {
+	if s == nil || !s.agentEnabled() || r == nil {
 		return false
 	}
 	if strings.TrimSpace(r.Header.Get("x-bili-plugin")) == "" {
