@@ -59,6 +59,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
+	proc := s.beginInflight(scopeFromRequest(r), laneName(lane))
+	defer s.endInflight(proc)
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	switch lane {
 	case laneAnthropic:

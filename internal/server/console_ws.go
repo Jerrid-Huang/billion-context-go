@@ -119,6 +119,7 @@ func (s *Server) consolePayload() map[string]any {
 	return map[string]any{
 		"mode":     s.modeName(),
 		"settings": s.settingsPayload(),
+		"requests": s.requestsReport(),
 		"health":   map[string]any{"ok": true, "version": serverVersion},
 		"stats": map[string]any{
 			"ok": true, "version": serverVersion, "totals": totals,

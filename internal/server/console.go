@@ -38,7 +38,7 @@ const consoleHTML = `<!doctype html>
   main { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
   .box { min-width: 0; padding: 10px; border: 1px solid var(--line); }
   .wide { grid-column: 1 / -1; }
-  .metrics { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-top: 1px solid var(--line); border-left: 1px solid var(--line); }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--line); border-left: 1px solid var(--line); }
   @media (max-width: 760px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .metric { padding: 8px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
   .metric b { display: block; font-size: 18px; font-weight: normal; }
@@ -54,17 +54,22 @@ const consoleHTML = `<!doctype html>
   .logline { position: absolute; left: 0; right: 0; height: 18px; line-height: 18px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
   .settings { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
   .settings input { width: 12ch; padding: 2px 4px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); font: inherit; }
+  .settings input::-webkit-outer-spin-button, .settings input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  .settings input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+  #set-path { margin: 0 0 8px; word-break: break-all; }
   a { color: var(--fg); }
 </style>
 </head>
 <body>
-<div class="bar"><h1>bili</h1><span class="meta" id="headline">-</span><button id="theme" type="button">theme: auto</button><button id="lang" type="button">Chinese</button><button id="mode" type="button" data-i18n="mode">mode</button><button id="settings" type="button" data-i18n="settings">settings</button><button id="refresh" type="button" data-i18n="refresh">refresh</button></div>
+<div class="bar"><h1>bili</h1><span class="meta" id="headline">-</span><button id="theme" type="button">theme: auto</button><button id="lang" type="button">Chinese</button><button id="mode" type="button" data-i18n="mode">mode</button><button id="refresh" type="button" data-i18n="refresh">refresh</button></div>
 <main>
-<section class="box wide"><h2 data-i18n="overview">overview</h2><div class="metrics" id="metrics">-</div></section><section class="box wide" id="settingsbox" hidden><h2 data-i18n="settings">settings</h2><div class="settings"><label><span data-i18n="agentRetention">agent retention (ms)</span> <input id="set-retention" type="number" min="1000" max="600000" step="1000"></label><label><span data-i18n="contextTarget">target K (tokens)</span> <input id="set-target" type="number" min="1024" max="4000000" step="1024"></label><button id="set-save" type="button" data-i18n="save">save</button><button id="set-cancel" type="button" data-i18n="cancel">cancel</button><span class="meta" id="set-note"></span></div></section>
-<section class="box wide"><h2 data-i18n="emergency">emergency compression</h2><div id="emergency">-</div></section>
+<section class="box wide"><h2 data-i18n="overview">overview</h2><div class="metrics" id="metrics">-</div></section>
 <section class="box wide"><h2 data-i18n="upstreams">upstreams</h2><div id="upstreams">-</div></section>
+<section class="box wide"><h2 data-i18n="emergency">emergency compression</h2><div id="emergency">-</div></section>
+<section class="box wide"><h2 data-i18n="requests">requests</h2><div id="requests">-</div></section>
 <section class="box wide"><h2 data-i18n="logs">logs</h2><div id="loghead">-</div><div id="logview" class="logview"><div id="logrows"></div></div></section>
 <section class="box wide"><h2 data-i18n="api">api</h2><div><a href="/__bili/health">health</a> <a href="/__bili/stats">stats</a> <a href="/__bili/upstreams">upstreams</a> <a href="/__bili/logs">logs</a></div></section>
+<section class="box wide"><h2 data-i18n="settings">settings</h2><div class="meta" id="set-path">-</div><div class="settings"><label><span data-i18n="agentRetention">agent retention (ms)</span> <input id="set-retention" type="number" min="1000" max="600000" step="1000" inputmode="numeric"></label><label><span data-i18n="contextTarget">target K (tokens)</span> <input id="set-target" type="number" min="1024" max="4000000" step="1024" inputmode="numeric"></label><button id="set-save" type="button" data-i18n="save">save</button><span class="meta" id="set-note"></span></div></section>
 </main>
 <script>
 (function () {
@@ -245,9 +250,9 @@ const consoleHTML = `<!doctype html>
 
   function fillSettings() {
     var s = view.settings || {};
-    $("set-retention").value = s.agentRetentionMs || "";
-    $("set-target").value = s.contextTarget || "";
-    $("set-note").textContent = s.path ? String(s.path) : "";
+    if (document.activeElement !== $("set-retention")) $("set-retention").value = s.agentRetentionMs || "";
+    if (document.activeElement !== $("set-target")) $("set-target").value = s.contextTarget || "";
+    $("set-path").textContent = s.path ? String(s.path) : "";
   }
 
   function saveSettings() {
@@ -264,31 +269,13 @@ const consoleHTML = `<!doctype html>
         if (!response.ok) throw new Error(data && data.error ? data.error : "HTTP " + response.status);
         view.settings = data;
         fillSettings();
-        $("set-note").textContent = t("saved") + (data.path ? " " + data.path : "");
+        $("set-note").textContent = t("saved");
       });
     }).catch(function (error) {
       $("set-note").textContent = String(error && error.message ? error.message : error);
     });
   }
 
-  function toggleSettings() {
-    var box = $("settingsbox");
-    if (!box.hidden) {
-      box.hidden = true;
-      return;
-    }
-    if (view.settings) {
-      fillSettings();
-    } else {
-      get("/__bili/settings").then(function (data) {
-        view.settings = data;
-        fillSettings();
-      }).catch(function (error) {
-        $("set-note").textContent = String(error && error.message ? error.message : error);
-      });
-    }
-    box.hidden = false;
-  }
 
   function renderUpstreams() {
     if (view.errors.upstreams) { fail("upstreams", view.errors.upstreams); return; }
@@ -317,11 +304,33 @@ const consoleHTML = `<!doctype html>
     var rows = jobs.map(function (job) {
       return [
         esc(job.scope || "-"), esc(job.key || "-"),
-        esc(stamp(job.started)), esc(num(job.ageSeconds)) + "s"
+        esc(stamp(job.started)), esc(num(job.ageSeconds)) + "s",
+        esc(compact(job.contextTokens)), esc(num(job.inflight))
       ];
     });
     show("emergency", "<div>" + esc(t("active")) + ": " + esc(num(jobs.length)) + "</div>" +
-      table([t("scope"), t("key"), t("started"), t("age")], rows));
+      table([t("scope"), t("key"), t("started"), t("age"), t("context"), t("inflight")], rows));
+  }
+
+  function renderRequests() {
+    if (view.errors.stats) { fail("requests", view.errors.stats); return; }
+    var list = view.requests || [];
+    if (!list.length) {
+      show("requests", "<div>" + esc(t("idle")) + "</div>");
+      return;
+    }
+    var showState = view.mode === "agent";
+    var headers = [t("scope"), t("started"), t("age")];
+    if (showState) headers.push(t("status"));
+    var rows = list.map(function (request) {
+      var row = [
+        esc(request.scope || "-"),
+        esc(stamp(request.started)), esc(num(request.ageSeconds)) + "s"
+      ];
+      if (showState) row.push(esc(request.state === "retained" ? t("stateRetained") : t("stateUpstream")));
+      return row;
+    });
+    show("requests", table(headers, rows));
   }
 
   function logAtBottom() {
@@ -400,9 +409,11 @@ const consoleHTML = `<!doctype html>
   function renderAll() {
     renderHeadline();
     renderStats();
-    renderEmergency();
     renderUpstreams();
+    renderEmergency();
+    renderRequests();
     renderLogs();
+    fillSettings();
   }
 
   function load(path, key) {
@@ -414,7 +425,8 @@ const consoleHTML = `<!doctype html>
     return Promise.all([
       load("/__bili/health", "health"),
       load("/__bili/stats", "stats"),
-      load("/__bili/upstreams", "upstreams")
+      load("/__bili/upstreams", "upstreams"),
+      load("/__bili/settings", "settings")
     ]).then(renderAll);
   }
 
@@ -440,9 +452,7 @@ const consoleHTML = `<!doctype html>
 
   $("refresh").addEventListener("click", function () { loadAll(); });
   $("mode").addEventListener("click", switchMode);
-  $("settings").addEventListener("click", toggleSettings);
   $("set-save").addEventListener("click", saveSettings);
-  $("set-cancel").addEventListener("click", function () { $("settingsbox").hidden = true; });
   $("theme").addEventListener("click", function () {
     setTheme(THEME === "auto" ? "light" : (THEME === "light" ? "dark" : "auto"));
   });

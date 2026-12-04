@@ -132,10 +132,15 @@ type Server struct {
 	// rewrites them while lanes are serving.
 	agentRetentionNS atomic.Int64
 	contextTarget    atomic.Int64
-	settingsPath     string
-	settingsMu       sync.Mutex
-	retainedMu       sync.Mutex
-	retained         map[string]*retainedTurn
+	// inflight lists the model requests currently inside the pipeline so the
+	// console can show them next to the emergency jobs.
+	inflightMu   sync.Mutex
+	inflight     map[int64]inflightEntry
+	inflightID   atomic.Int64
+	settingsPath string
+	settingsMu   sync.Mutex
+	retainedMu   sync.Mutex
+	retained     map[string]*retainedTurn
 }
 
 // New validates opts and builds a Server.

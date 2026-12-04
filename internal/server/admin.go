@@ -84,6 +84,7 @@ func (s *Server) serveStats(w http.ResponseWriter, r *http.Request) {
 		"totals":          totals,
 		"metrics":         statsMetrics(totals),
 		"emergency":       s.emergencyJobs(),
+		"requests":        s.requestsReport(),
 	})
 }
 
@@ -98,10 +99,12 @@ func (s *Server) emergencyJobs() []map[string]any {
 	now := time.Now()
 	for _, job := range s.emergency.snapshot() {
 		out = append(out, map[string]any{
-			"scope":      job.Scope,
-			"key":        job.Key,
-			"started":    job.Started.Format(time.RFC3339),
-			"ageSeconds": int(now.Sub(job.Started).Seconds()),
+			"scope":         job.Scope,
+			"key":           job.Key,
+			"started":       job.Started.Format(time.RFC3339),
+			"ageSeconds":    int(now.Sub(job.Started).Seconds()),
+			"contextTokens": job.SourceTokens,
+			"inflight":      s.inflightCount(job.Scope),
 		})
 	}
 	return out

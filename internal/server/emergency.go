@@ -187,9 +187,10 @@ func (m *emergencyManager) active() int {
 // endpoint. The manager owns the channel and the map entry, so callers only
 // ever see this snapshot.
 type emergencyJobView struct {
-	Scope   string
-	Key     string
-	Started time.Time
+	Scope        string
+	Key          string
+	Started      time.Time
+	SourceTokens int
 }
 
 func (m *emergencyManager) snapshot() []emergencyJobView {
@@ -197,7 +198,7 @@ func (m *emergencyManager) snapshot() []emergencyJobView {
 	defer m.mu.Unlock()
 	out := make([]emergencyJobView, 0, len(m.jobs))
 	for _, job := range m.jobs {
-		out = append(out, emergencyJobView{Scope: job.scope, Key: job.key, Started: job.started})
+		out = append(out, emergencyJobView{Scope: job.scope, Key: job.key, Started: job.started, SourceTokens: job.finger.sourceTokens})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Started.Before(out[j].Started) })
 	return out
