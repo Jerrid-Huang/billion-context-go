@@ -471,6 +471,18 @@ func (s *Server) flatSearchTool(session *flatSession, call acpCall) (string, boo
 			hits = append(hits, hit{label: fmt.Sprintf("b%d", entry.Number), summary: entry.Block.Summary})
 		}
 	}
+	// Units carry the raw content of the current round. Block summaries are the
+	// only text the ledger keeps, so a search that skipped units missed every
+	// message no block ever folded; unit hits are labelled mNNNNN so the model
+	// can address them directly.
+	for i, unitIndex := range view.VisibleUnits {
+		if len(hits) >= 10 {
+			break
+		}
+		if text, ok := flatUnitSearchText(view, unitIndex, query); ok {
+			hits = append(hits, hit{label: fmt.Sprintf("m%05d", i), summary: text})
+		}
+	}
 	for _, block := range s.flatStore.snapshot() {
 		if !block.Alive || !strings.Contains(strings.ToLower(block.Summary), query) {
 			continue
@@ -491,10 +503,10 @@ func (s *Server) flatSearchTool(session *flatSession, call acpCall) (string, boo
 		}
 	}
 	if len(hits) == 0 {
-		return "no compressed block matches " + input.Query, false, true
+		return "no unit or compressed block matches " + input.Query, false, true
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d block(s) match %q:\n", len(hits), input.Query)
+	fmt.Fprintf(&b, "%d match(es) for %q:\n", len(hits), input.Query)
 	for _, item := range hits {
 		fmt.Fprintf(&b, "- %s: %s\n", item.label, oneLine(item.summary, 240))
 	}
@@ -505,6 +517,41 @@ func (s *flatSession) sourceCopy() []core.CoreMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]core.CoreMessage{}, s.source...)
+}
+
+// flatUnitSearchText reports whether one visible unit contains the query and
+// returns a short window around the first match. A tool call contributes its
+// canonical arguments, a tool result its text.
+func flatUnitSearchText(view flatView, unitIndex int, query string) (string, bool) {
+	var b strings.Builder
+	for _, at := range view.Units.Messages(unitIndex) {
+		if at < 0 || at >= len(view.Clean) {
+			continue
+		}
+		message := view.Clean[at]
+		if message.Text != nil && *message.Text != "" {
+			b.WriteString(*message.Text)
+			b.WriteByte('\n')
+		}
+		if message.CanonicalArgs != "" {
+			b.WriteString(message.CanonicalArgs)
+			b.WriteByte('\n')
+		}
+	}
+	text := b.String()
+	at := strings.Index(strings.ToLower(text), query)
+	if at < 0 {
+		return "", false
+	}
+	start := at - 80
+	if start < 0 {
+		start = 0
+	}
+	end := at + len(query) + 160
+	if end > len(text) {
+		end = len(text)
+	}
+	return oneLine(text[start:end], 240), true
 }
 
 func oneLine(text string, limit int) string {

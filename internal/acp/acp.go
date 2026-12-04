@@ -171,7 +171,7 @@ func Description(name string) string {
 	case "delete":
 		return "Permanently removes one block from the ledger. Use only when its summary is wrong or useless: its units become inline again and that range never folds again. blockId is the bN shown in this request."
 	case "search_context":
-		return "Search through compressed block summaries by keyword. Use BEFORE decompressing to find the right block."
+		return "Search the current round units (mNNNNN) and the compressed block summaries (bN) by keyword. Use BEFORE decompressing to find the right block."
 	case "acp_status":
 		return "Show context usage and compressible ranges. No args = overview; pass scope/view/tool/sort/limit/archiveDetail for targeted listings."
 	case "acp_cache":
