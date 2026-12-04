@@ -95,7 +95,11 @@ async function readBodyText(response: Response): Promise<string> {
 /** Explain the Go proxy's plugin-tool errors in host terms. */
 export function explainToolFailure(status: number, tool: string, body: string): string {
   if (status === 404) {
-    return `the Go proxy has not seen conversation traffic for this session yet \u2014 send one model request through it before calling ${tool}`;
+    const match = body.match(/"error"\s*:\s*"([^"]+)"/);
+    const detail = match ? match[1] : body.trim();
+    return detail
+      ? `the Go proxy refused ${tool}: ${detail}`
+      : `the Go proxy has not seen conversation traffic for this session yet \u2014 send one model request through it before calling ${tool}`;
   }
   if (status === 400 && body.includes("unknown tool")) {
     return `the Go proxy does not offer tool ${tool} (its manifest may be older than this plugin)`;

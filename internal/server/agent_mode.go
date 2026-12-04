@@ -86,10 +86,22 @@ func (s *Server) lookupRetained(scope string) *retainedTurn {
 		return nil
 	}
 	if !time.Now().Before(entry.expires) {
-		delete(s.retained, scope)
-		return nil
+		// The response may still be flushing: a request for this scope is inside
+		// the pipeline, so the view this call prepared is the right one even when
+		// its prepare-time expiry already passed (a long stream outlives it).
+		if s.inflightCount(scope) == 0 {
+			delete(s.retained, scope)
+			return nil
+		}
 	}
 	return entry
+}
+
+// retainedCount reports how many views the endpoint can still serve.
+func (s *Server) retainedCount() int {
+	s.retainedMu.Lock()
+	defer s.retainedMu.Unlock()
+	return len(s.retained)
 }
 
 // servePluginTool executes one ACP call forwarded by the harness. The body is
@@ -132,6 +144,7 @@ func (s *Server) servePluginTool(w http.ResponseWriter, r *http.Request) {
 	}
 	entry := s.lookupRetained(scope)
 	if entry == nil {
+		s.logf("[agent] scope=%s tool=%s miss in_flight=%d retained=%d", scope, tool, s.inflightCount(scope), s.retainedCount())
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no request for this conversation is retained (agent mode keeps one finished request's view for " + s.agentRetention().String() + "); send the conversation through the proxy first, or set BILI_AGENT_RETENTION_MS higher"})
 		return
 	}
