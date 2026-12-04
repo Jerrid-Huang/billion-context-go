@@ -9,6 +9,7 @@ import (
 
 const (
 	pluginManifestPath    = "/__bili/plugin/manifest"
+	pluginToolPath        = "/__bili/plugin/tool"
 	pluginStatusPath      = "/__bili/plugin/status"
 	pluginRuntimeInfoPath = "/__bili/plugin/runtime-info"
 	pluginAttributionPath = "/__bili/plugin/attribution"
@@ -49,12 +50,18 @@ func (s *Server) servePluginManifest(w http.ResponseWriter, r *http.Request) {
 	if !methodGet(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	// Proxy mode keeps the ACP loop inside the proxy, so there is no tool
+	// endpoint to advertise and a host must not register (and then own) the
+	// tools. Agent mode advertises one: the host executes the calls it
+	// intercepts and posts them back here.
+	mode := "proxy"
+	payload := map[string]any{
 		"ok":              true,
 		"protocolVersion": pluginProtocolVersion,
 		"proxy":           "billion-context",
 		"version":         pluginManifestVersion,
 		"commit":          pluginManifestCommit,
+		"mode":            mode,
 		"toolNames":       s.pluginToolNames(),
 		"tools": map[string]any{
 			"anthropic": s.pluginManifestTools("anthropic"),
@@ -65,20 +72,34 @@ func (s *Server) servePluginManifest(w http.ResponseWriter, r *http.Request) {
 		"statusEndpoint":      pluginStatusPath,
 		"runtimeInfoEndpoint": pluginRuntimeInfoPath,
 		"capabilities":        map[string]any{},
-	})
+	}
+	if s.agentMode {
+		payload["mode"] = "agent"
+		payload["toolEndpoint"] = pluginToolPath
+		payload["toolRetentionMs"] = s.agentRetention.Milliseconds()
+		payload["capabilities"] = map[string]any{"agentMode": true}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // pluginManifestTools renders one wire's declarations, filtered to the tools
 // this instance actually executes and with the image tool appended last.
 func (s *Server) pluginManifestTools(kind string) []any {
+	// Agent mode registers the tools natively in the host, so they carry the
+	// plain description: the host executes a direct call, nothing is intercepted
+	// behind the model's back. Proxy mode keeps the proxy-calling convention note.
+	note := "proxy"
+	if s.agentMode {
+		note = ""
+	}
 	var all []any
 	switch kind {
 	case "anthropic":
-		all = acp.AnthropicFor("proxy")
+		all = acp.AnthropicFor(note)
 	case "openai":
-		all = acp.OpenAIFor("proxy")
+		all = acp.OpenAIFor(note)
 	case "responses":
-		all = acp.ResponsesFor("proxy")
+		all = acp.ResponsesFor(note)
 	default:
 		return []any{}
 	}

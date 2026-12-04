@@ -239,15 +239,22 @@ func contextLimitFromRequest(r *http.Request, bodyModel string) int {
 // laneFromRequest names the plugin lane that owns compression for this
 // request. Only a lane with traffic evidence of a durable carrier shape gets
 // its carriers pinned, so an unknown or missing header disables the classifier.
-// pluginModeFromRequest reports whether the host announced native ACP tools.
-// A plugin header is required; an explicit compression:"proxy" override keeps
-// wire injection (the host registered the tools but cannot execute them), so
-// only a plugin request without that override is plugin mode.
-func pluginModeFromRequest(r *http.Request) bool {
-	// Proxy-only: the proxy always owns the ACP tool loop. A host that still
-	// registers native tools keeps using the reporting headers, but the calls
-	// themselves are intercepted and executed here.
-	return false
+// pluginModeFromRequest reports whether this request belongs to the host's ACP
+// tool loop. Only agent mode hands the loop over; a plugin header is still
+// required, and an explicit compression:"proxy" override keeps wire injection
+// (a host that registered the tools but cannot execute them). Proxy mode
+// answers false for every request: there the proxy always owns the loop.
+func (s *Server) pluginModeFromRequest(r *http.Request) bool {
+	if s == nil || !s.agentMode || r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("x-bili-plugin")) == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("x-bili-plugin-compression")), "proxy") {
+		return false
+	}
+	return true
 }
 
 // acpMatcher returns the per-turn proxy-tool classifier. Plugin-mode requests

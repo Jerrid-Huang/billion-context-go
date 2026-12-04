@@ -238,7 +238,11 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
     const count = registerManifestTools(ctx, origin, manifest);
     if (!active) return;
     toolsReady = true;
-    console.error(`[bili-go-native] registered ${count} tool(s) from ${origin}`);
+    const mode = manifest.mode === "agent" ? "agent" : "proxy";
+    console.error(
+      `[bili-go-native] registered ${count} tool(s) from ${origin} (mode=${mode})` +
+        (mode === "agent" ? `; the harness executes them via ${manifest.toolEndpoint ?? "/__bili/plugin/tool"}` : "")
+    );
   };
 
   const logRegistrationFailure = (error: unknown): void => {

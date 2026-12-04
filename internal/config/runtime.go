@@ -25,6 +25,16 @@ type Runtime struct {
 	// OutputHeadroomMaxPct caps the per-turn output reservation taken out of
 	// the context window before preflight judge input (#896).
 	OutputHeadroomMaxPct float64
+	// AgentMode switches the ACP tool loop to the host: the harness executes
+	// compress/decompress/delete/search_context through /__bili/plugin/tool
+	// instead of the proxy intercepting them in the wire lanes. Proxy mode is
+	// the default. Requests that do not carry the plugin header keep proxy-mode
+	// interception even when agent mode is on.
+	AgentMode bool
+	// AgentRetentionMS is how long one finished request's view stays addressable
+	// by that endpoint. The harness calls it right after the response, so the
+	// window only has to cover that gap.
+	AgentRetentionMS int
 }
 
 // DefaultModelContextLimit mirrors the host default when nothing is configured.
@@ -86,6 +96,31 @@ func Resolve(flagPath string) (*Runtime, error) {
 	if v, ok := rawFloat(file.Raw, "compress", "outputHeadroomMaxPct"); ok && v > 0 && v <= 1 {
 		r.OutputHeadroomMaxPct = v
 	}
+	r.AgentRetentionMS = 8000
+	if v, ok := rawInt(file.Raw, "agentRetentionMs"); ok && v >= 1000 && v <= 600000 {
+		r.AgentRetentionMS = v
+	}
+	if v := strings.TrimSpace(os.Getenv("BILI_AGENT_RETENTION_MS")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 1000 && parsed <= 600000 {
+			r.AgentRetentionMS = parsed
+		}
+	}
+	mode := ""
+	if v, ok := rawString(file.Raw, "mode"); ok {
+		mode = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("BILI_MODE"))); v != "" {
+		mode = v
+	}
+	switch mode {
+	case "agent":
+		r.AgentMode = true
+	case "", "proxy":
+		r.AgentMode = false
+	default:
+		return nil, fmt.Errorf("mode %q: expected proxy or agent", mode)
+	}
+
 	r.ImageRescale = imageRescaleEnabled(os.Getenv("BILI_IMAGE_RESCALE"))
 	r.ImageMaxDim = 1600
 	if v := strings.TrimSpace(os.Getenv("BILI_IMAGE_RESCALE_MAX_DIM")); v != "" {

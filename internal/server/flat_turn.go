@@ -35,6 +35,7 @@ func (s *Server) prepareFlatTurn(scope, lane string, contextLimit int, messages 
 		overhead = 0
 	}
 	turn := s.flatTurnFromSession(scope, lane, contextLimit, clean, overhead, session, nil)
+	s.retainTurn(turn)
 	s.logf("[flat] scope=%s source=%d messages=%d source_tokens=%d tokens=%d limit=%d blocks=%d covered=%d",
 		scope, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.ContextLimit, turn.MatchedBlocks, turn.CoveredMessages)
 	return turn

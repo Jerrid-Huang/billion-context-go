@@ -60,6 +60,26 @@ Agents: `claude`, `codex`, `pi`, `omp`, `opencode`, `kimi`, `hermes`,
 `zcode`, and `dsh` (manual). Use `node dist/install.js list` to inspect
 installs and `remove` to uninstall. `--home DIR` creates a portable install.
 
+## Modes
+
+The proxy has two ownership models for the compression tool loop:
+
+- **proxy** (default): the proxy injects `compress`/`decompress`/`delete`/
+  `search_context` into every upstream request and intercepts the model's
+  calls in the wire lane, so the client never sees them.
+- **agent**: the harness (through the plugin manifest) registers the tools and
+  executes them itself. The proxy stops intercepting them, forwards the calls
+  to the client, and serves them from `POST /__bili/plugin/tool`. Because
+  refs are numbered per request and never stored, the proxy keeps the finished
+  request's view in memory (blocks, units and the rendered result) for
+  `agentRetentionMs` (default 8s) so a call that arrives right after the
+  response still resolves the refs the model just saw. Once the window has
+  passed the endpoint answers 404 and the client must send a request through
+  the proxy first.
+
+Select the mode with `mode: agent` in the config file or `BILI_MODE=agent`;
+tune the window with `agentRetentionMs` / `BILI_AGENT_RETENTION_MS`.
+
 ## Reference
 
 This is a Go rewrite of the original

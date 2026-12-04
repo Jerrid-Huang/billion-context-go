@@ -92,7 +92,7 @@ func (s *Server) ServeOpenAI(w http.ResponseWriter, r *http.Request) {
 	markCore(r)
 	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), s.judgeContextLimitFor(r, req.Model, rawBody), flat.Msgs, tokenCount)
 	markPrepared(r)
-	turn.PluginMode = pluginModeFromRequest(r)
+	turn.PluginMode = s.pluginModeFromRequest(r)
 
 	s.serveOpenAITurn(w, r, req, rawBody, flat.SystemText, turn)
 }

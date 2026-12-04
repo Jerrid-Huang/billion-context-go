@@ -24,10 +24,17 @@ export type ManifestToolEntry = {
 
 /** GET /__bili/plugin/manifest. Go serves protocolVersion 1 or 2 with an empty
  *  capabilities object: there is no fork, snapshot, incremental-turn or
- *  external-summary support in the Go store. */
+ *  external-summary support in the Go store.
+ *
+ *  mode is "proxy" when the proxy intercepts the ACP tools in its own wire
+ *  lanes (the host must not register them) and "agent" when the host owns the
+ *  tool loop: the manifest then advertises toolEndpoint and the host forwards
+ *  each call to it. */
 export type GoProxyManifest = {
   ok?: boolean;
   protocolVersion: number;
+  mode?: "proxy" | "agent";
+  toolRetentionMs?: number;
   proxy: string;
   version: string;
   commit?: string;

@@ -32,6 +32,8 @@ func (s *Server) ServeManagement(w http.ResponseWriter, r *http.Request) {
 		s.servePluginManifest(w, r)
 	case pluginStatusPath:
 		s.servePluginStatus(w, r)
+	case pluginToolPath:
+		s.servePluginTool(w, r)
 	case pluginTurnPath:
 		servePluginTurn(w, r)
 	case pluginRuntimeInfoPath, pluginAttributionPath, pluginCompactPath, pluginSessionNamePath:

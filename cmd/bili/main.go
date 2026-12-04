@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 
 	"billioncontext/internal/config"
 	"billioncontext/internal/proxy"
@@ -115,6 +116,8 @@ func start(args []string) error {
 		ImageTokenCap:        runtime.ImageTokenCap,
 		MessageTimestamps:    &runtime.MessageTimestamps,
 		OutputHeadroomMaxPct: runtime.OutputHeadroomMaxPct,
+		AgentMode:            runtime.AgentMode,
+		AgentRetention:       time.Duration(runtime.AgentRetentionMS) * time.Millisecond,
 		Stats:                stats,
 		StatsStore:           store,
 		FlatBlocks:           flatBlocks,

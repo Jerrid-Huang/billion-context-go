@@ -44,6 +44,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r = withRequestTiming(r)
 	defer s.logTiming(r)
+	if s.agentMode {
+		// The ACP window starts when the response is done, not when the request
+		// was prepared (a long stream must not spend it).
+		defer s.touchRetained(scopeFromRequest(r))
+	}
 	lane := compressionLane(r.URL.Path)
 	if lane == laneNone {
 		http.NotFound(w, r)

@@ -49,7 +49,7 @@ func (s *Server) ServeGoogle(w http.ResponseWriter, r *http.Request) {
 	markCore(r)
 	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), s.judgeContextLimitFor(r, model, rawBody), flat.Msgs, tokenCount)
 	markPrepared(r)
-	turn.PluginMode = pluginModeFromRequest(r)
+	turn.PluginMode = s.pluginModeFromRequest(r)
 
 	s.serveGoogleTurn(w, r, turn, rawBody, model, flat.SystemText)
 }

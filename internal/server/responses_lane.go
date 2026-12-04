@@ -76,7 +76,7 @@ func (s *Server) ServeResponses(w http.ResponseWriter, r *http.Request) {
 
 	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), s.judgeContextLimitFor(r, req.Model, rawBody), projection.Msgs, tokenCount)
 	markPrepared(r)
-	turn.PluginMode = pluginModeFromRequest(r)
+	turn.PluginMode = s.pluginModeFromRequest(r)
 	s.serveResponsesTurn(w, r, req, rawBody, projection, turn)
 }
 

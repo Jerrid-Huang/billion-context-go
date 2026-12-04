@@ -6,6 +6,20 @@ manifest serves, forwards native tool calls to `POST /__bili/plugin/tool`,
 and stamps the plugin identity headers on model requests. The package is
 **attach-only** - it never spawns, restarts, rotates or stops a proxy.
 
+## Modes
+
+The proxy runs in one of two modes (`mode` in the proxy config or
+`BILI_MODE`), and the manifest tells the plugin which one is active:
+
+- `proxy` (default): the proxy injects the compression tools into every
+  upstream request and intercepts the model's calls itself. The manifest does
+  not advertise a tool endpoint, so the plugin registers nothing.
+- `agent`: the host owns the tool loop. The manifest advertises
+  `toolEndpoint` and `toolRetentionMs`, the plugin registers the tools, and
+  every native call is forwarded to the proxy. The proxy keeps the finished
+  request's view (refs, blocks, rendered result) in memory for that window so
+  the forwarded refs still resolve.
+
 ## Build
 
 ```bash

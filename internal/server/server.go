@@ -75,6 +75,13 @@ type Options struct {
 	// live estimate and the recommended cap. Nil means on; tests that assert
 	// exact message counts turn it off.
 	ContextUsage *bool
+	// AgentMode hands the ACP tool loop to the host: plugin requests forward
+	// compress/decompress/delete/search_context to the harness, which executes
+	// them through /__bili/plugin/tool. Proxy mode (default) intercepts them.
+	AgentMode bool
+	// AgentRetention is how long a finished request's view stays addressable by
+	// that endpoint. Zero keeps agentRetentionDefault.
+	AgentRetention time.Duration
 }
 
 // Server is the shared compression pipeline. Wire packages only extract
@@ -110,6 +117,12 @@ type Server struct {
 	dumpPath                    string
 	dumpMu                      sync.Mutex
 	dumped                      bool
+	// agentMode and agentRetention back the agent-mode ACP endpoint; retained
+	// holds at most one finished request view per conversation scope.
+	agentMode      bool
+	agentRetention time.Duration
+	retainedMu     sync.Mutex
+	retained       map[string]*retainedTurn
 }
 
 // New validates opts and builds a Server.
@@ -162,7 +175,13 @@ func New(opts Options) (*Server, error) {
 	if headroomCap <= 0 || headroomCap > 1 {
 		headroomCap = defaultOutputHeadroomMaxPct
 	}
+	agentRetention := opts.AgentRetention
+	if agentRetention <= 0 {
+		agentRetention = agentRetentionDefault
+	}
 	server := &Server{
+		agentMode:                   opts.AgentMode,
+		agentRetention:              agentRetention,
 		config:                      config,
 		client:                      client,
 		logf:                        logf,
@@ -314,7 +333,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), s.judgeContextLimitFor(r, req.Model, rawBody), flat.Msgs, tokenCount)
 	markPrepared(r)
-	turn.PluginMode = pluginModeFromRequest(r)
+	turn.PluginMode = s.pluginModeFromRequest(r)
 	s.serveTurn(w, r, req, rawBody, system, flat.CacheControls, turn)
 }
 
