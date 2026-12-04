@@ -21,6 +21,10 @@ const agentRetentionDefault = 30 * time.Second
 // decompress returns in its tool result.
 const agentDecompressTextLimit = 200000
 
+// agentCallWaitTimeout bounds how long one ACP call is parked while its
+// conversation is still requesting upstream.
+const agentCallWaitTimeout = 2 * time.Minute
+
 // retainedTurn is one finished request's view, kept in memory so the ACP
 // endpoint can resolve the mNNNNN/bN refs the model just saw. Refs are numbered
 // per request and never stored, so the request itself is the only way to map
@@ -86,15 +90,35 @@ func (s *Server) lookupRetained(scope string) *retainedTurn {
 		return nil
 	}
 	if !time.Now().Before(entry.expires) {
-		// The response may still be flushing: a request for this scope is inside
-		// the pipeline, so the view this call prepared is the right one even when
-		// its prepare-time expiry already passed (a long stream outlives it).
-		if s.inflightCount(scope) == 0 {
-			delete(s.retained, scope)
-			return nil
-		}
+		return nil
 	}
 	return entry
+}
+
+// waitRetained parks one ACP call until the conversation leaves the pipeline and
+// its view is addressable again. A call issued while the response is still
+// streaming would otherwise race the deferred touchRetained, which only re-arms
+// the window once the handler returns.
+func (s *Server) waitRetained(scope string) *retainedTurn {
+	deadline := time.Now().Add(agentCallWaitTimeout)
+	waiting := false
+	for {
+		if s.inflightCount(scope) == 0 {
+			s.retainedMu.Lock()
+			entry, ok := s.retained[scope]
+			s.retainedMu.Unlock()
+			if ok && entry != nil && time.Now().Before(entry.expires) {
+				return entry
+			}
+		} else if !waiting {
+			waiting = true
+			s.logf("[agent] scope=%s waiting for the response to finish", scope)
+		}
+		if !time.Now().Before(deadline) {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 // retainedCount reports how many views the endpoint can still serve.
@@ -143,6 +167,9 @@ func (s *Server) servePluginTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entry := s.lookupRetained(scope)
+	if entry == nil {
+		entry = s.waitRetained(scope)
+	}
 	if entry == nil {
 		s.logf("[agent] scope=%s tool=%s miss in_flight=%d retained=%d", scope, tool, s.inflightCount(scope), s.retainedCount())
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no request for this conversation is retained (agent mode keeps one finished request's view for " + s.agentRetention().String() + "); send the conversation through the proxy first, or set BILI_AGENT_RETENTION_MS higher"})
