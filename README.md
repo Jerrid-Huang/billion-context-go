@@ -72,7 +72,7 @@ The proxy has two ownership models for the compression tool loop:
   to the client, and serves them from `POST /__bili/plugin/tool`. Because
   refs are numbered per request and never stored, the proxy keeps the finished
   request's view in memory (blocks, units and the rendered result) for
-  `agentRetentionMs` (default 8s) so a call that arrives right after the
+  `agentRetentionMs` (default 30s) so a call that arrives right after the
   response still resolves the refs the model just saw. Once the window has
   passed the endpoint answers 404 and the client must send a request through
   the proxy first.
@@ -83,7 +83,7 @@ tune the window with `agentRetentionMs` / `BILI_AGENT_RETENTION_MS`.
 The mode can also be switched while the proxy is running:
 
 ```bash
-curl -s http://127.0.0.1:8787/__bili/mode                     # {"ok":true,"mode":"proxy","retentionMs":8000}
+curl -s http://127.0.0.1:8787/__bili/mode                     # {"ok":true,"mode":"proxy","retentionMs":30000}
 curl -s -X POST -d '{"mode":"agent"}' http://127.0.0.1:8787/__bili/mode
 ```
 

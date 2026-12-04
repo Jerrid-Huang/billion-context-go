@@ -96,7 +96,7 @@ func Resolve(flagPath string) (*Runtime, error) {
 	if v, ok := rawFloat(file.Raw, "compress", "outputHeadroomMaxPct"); ok && v > 0 && v <= 1 {
 		r.OutputHeadroomMaxPct = v
 	}
-	r.AgentRetentionMS = 8000
+	r.AgentRetentionMS = 30000
 	if v, ok := rawInt(file.Raw, "agentRetentionMs"); ok && v >= 1000 && v <= 600000 {
 		r.AgentRetentionMS = v
 	}

@@ -15,7 +15,7 @@ import (
 // the ACP endpoint. The harness executes the model's compress/decompress/
 // delete/search_context calls itself and sends them here right after the
 // response, so the window only has to cover that gap; a later call re-arms it.
-const agentRetentionDefault = 8 * time.Second
+const agentRetentionDefault = 30 * time.Second
 
 // agentDecompressTextLimit caps the decompressed content one agent-mode
 // decompress returns in its tool result.
