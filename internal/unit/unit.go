@@ -188,11 +188,13 @@ func (u Unit) Hash() string {
 		io.WriteString(h, string(u.Call.Role))
 		io.WriteString(h, deref(u.Call.ToolName))
 		io.WriteString(h, canonicalArgsOf(u.Call))
-		writeFlag(h, u.Call.ToolIsError)
+		// The error flags are protocol metadata, not content: an Anthropic
+		// tool_result carries is_error while an OpenAI tool message has no such
+		// field, so hashing them would make the same turn change identity when
+		// the client switches wire protocols.
 		if u.Result != nil {
 			h.Write([]byte{1})
 			io.WriteString(h, normalizeText(u.Result.TextBody()))
-			writeFlag(h, u.Result.ToolIsError)
 			for _, seed := range mediaSeeds(*u.Result) {
 				io.WriteString(h, seed)
 			}

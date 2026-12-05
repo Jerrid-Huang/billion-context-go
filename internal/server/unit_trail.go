@@ -1,8 +1,12 @@
 package server
 
 import (
+	"crypto/sha256"
+	"fmt"
+	"strings"
 	"time"
 
+	"billioncontext/internal/core"
 	"billioncontext/internal/flatledger"
 )
 
@@ -13,6 +17,11 @@ type unitBrief struct {
 	ctype string
 	tool  string
 	text  string
+	// srcs fingerprints every source message of the unit: role, content type,
+	// tool name, text length and a short hash of the exact bytes the unit hash
+	// consumes. A diverged unit then names the message that changed instead of
+	// only showing the first characters of the first one.
+	srcs string
 }
 
 type unitTrail struct {
@@ -42,6 +51,7 @@ func (s *Server) compareUnits(scope string, session *flatSession) {
 			break
 		}
 		brief := unitBrief{hash: hash}
+		var srcs strings.Builder
 		for _, at := range view.Units.Messages(i) {
 			if at < 0 || at >= len(view.Clean) {
 				continue
@@ -59,7 +69,9 @@ func (s *Server) compareUnits(scope string, session *flatSession) {
 			if brief.text == "" && message.Text != nil {
 				brief.text = oneLine(*message.Text, unitTrailText)
 			}
+			writeSourceDigest(&srcs, message)
 		}
+		brief.srcs = srcs.String()
 		units = append(units, brief)
 	}
 	s.unitMu.Lock()
@@ -83,16 +95,32 @@ func (s *Server) compareUnits(scope string, session *flatSession) {
 	}
 	for i := 0; i < limit; i++ {
 		if prev.units[i].hash != units[i].hash {
-			s.logf("[units] scope=%s diverged at unit %d of %d: prev %s/%s/%s %q now %s/%s/%s %q",
+			s.logf("[units] scope=%s diverged at unit %d of %d: prev %s/%s/%s %q [%s] now %s/%s/%s %q [%s]",
 				scope, i, len(units),
-				prev.units[i].role, prev.units[i].ctype, prev.units[i].tool, prev.units[i].text,
-				units[i].role, units[i].ctype, units[i].tool, units[i].text)
+				prev.units[i].role, prev.units[i].ctype, prev.units[i].tool, prev.units[i].text, prev.units[i].srcs,
+				units[i].role, units[i].ctype, units[i].tool, units[i].text, units[i].srcs)
 			return
 		}
 	}
 	if len(prev.units) != len(units) {
 		s.logf("[units] scope=%s shared prefix %d units, count changed %d -> %d", scope, limit, len(prev.units), len(units))
 	}
+}
+
+// writeSourceDigest appends one compact fingerprint per source message. The
+// hash covers what the unit identity hashes, so two digests that differ name the
+// component that changed even when the first characters are identical.
+func writeSourceDigest(b *strings.Builder, message core.CoreMessage) {
+	text := message.TextBody()
+	tool := ""
+	if message.ToolName != nil {
+		tool = *message.ToolName
+	}
+	sum := sha256.Sum256([]byte(string(message.Role) + "\x00" + string(message.ContentType) + "\x00" + tool + "\x00" + text))
+	if b.Len() > 0 {
+		b.WriteByte(' ')
+	}
+	fmt.Fprintf(b, "%s/%s/%s/%d:%x", message.Role, message.ContentType, tool, len(text), sum[:4])
 }
 
 // unitTrailReset drops the remembered sequences (the mode switch does not keep
@@ -102,4 +130,3 @@ func (s *Server) unitTrailReset() {
 	s.unitTrail = nil
 	s.unitMu.Unlock()
 }
-
