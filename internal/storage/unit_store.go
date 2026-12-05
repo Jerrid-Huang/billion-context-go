@@ -28,7 +28,7 @@ func (s *Store) LoadUnitBlocks(ctx context.Context) ([]flatledger.Block, error) 
 	if err := s.ready("load unit blocks"); err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(`SELECT block_id, units, last_id, summary_hash, summary, summary_tokens, alive FROM %s`, unitTableSQL()))
+	rows, err := s.pool.Query(ctx, fmt.Sprintf(`SELECT block_id, units, last_id, loose_units, loose_last, summary_hash, summary, summary_tokens, alive FROM %s`, unitTableSQL()))
 	if err != nil {
 		return nil, err
 	}
@@ -36,13 +36,15 @@ func (s *Store) LoadUnitBlocks(ctx context.Context) ([]flatledger.Block, error) 
 	blocks := make([]flatledger.Block, 0, 256)
 	for rows.Next() {
 		var block flatledger.Block
-		var id, last, summaryHash []byte
-		var units [][]byte
-		if err := rows.Scan(&id, &units, &last, &summaryHash, &block.Summary, &block.SummaryTokens, &block.Alive); err != nil {
+		var id, last, looseLast, summaryHash []byte
+		var units, looseUnits [][]byte
+		if err := rows.Scan(&id, &units, &last, &looseUnits, &looseLast, &summaryHash, &block.Summary, &block.SummaryTokens, &block.Alive); err != nil {
 			return nil, err
 		}
 		block.Units = hashesFromBytes(units)
 		block.LastID = hashFromBytes(last)
+		block.Loose = hashesFromBytes(looseUnits)
+		block.LooseLast = hashFromBytes(looseLast)
 		block.SummaryHash = hashFromBytes(summaryHash)
 		block.IDValue = hashFromBytes(id)
 		blocks = append(blocks, block)
@@ -59,9 +61,10 @@ func (s *Store) SaveUnitBlock(ctx context.Context, block flatledger.Block) error
 	}
 	id := block.ID()
 	_, err := s.pool.Exec(ctx, fmt.Sprintf(`INSERT INTO %s
-		(block_id, units, last_id, summary_hash, summary, summary_tokens, alive)
-		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (block_id) DO NOTHING`, unitTableSQL()),
-		id[:], hashesToBytes(block.Units), block.LastID[:], block.SummaryHash[:], block.Summary, block.SummaryTokens, block.Alive)
+		(block_id, units, last_id, loose_units, loose_last, summary_hash, summary, summary_tokens, alive)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (block_id) DO NOTHING`, unitTableSQL()),
+		id[:], hashesToBytes(block.Units), block.LastID[:], hashesToBytes(block.Loose), block.LooseLast[:],
+		block.SummaryHash[:], block.Summary, block.SummaryTokens, block.Alive)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {

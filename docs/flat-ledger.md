@@ -10,13 +10,16 @@ database; `bNN` is computed per downstream request.
 CREATE TABLE summary_blocks (
     block_id       bytea   PRIMARY KEY,  -- H(summary || last_hash), content identity
     units          bytea[] NOT NULL,     -- unit hashes, WITHOUT the last element
-    last_hash      bytea   NOT NULL,     -- the last element, stored separately
+    last_id        bytea   NOT NULL,     -- the last element, stored separately
+    loose_units    bytea[],              -- the same, in loose space (0018)
+    loose_last     bytea,                -- loose identity of last_id
     summary_hash   bytea   NOT NULL,     -- hash of the summary text
     summary        text    NOT NULL,
     summary_tokens integer NOT NULL DEFAULT 0,
     alive          boolean NOT NULL DEFAULT true
 );
-CREATE UNIQUE INDEX idx_summary_blocks_last ON summary_blocks (last_hash);
+CREATE UNIQUE INDEX idx_summary_blocks_last_id ON summary_blocks (last_id);
+CREATE INDEX idx_summary_blocks_loose_last ON summary_blocks (loose_last);
 ```
 
 A unit is one wire message, or a tool call together with the results that answer
@@ -53,6 +56,24 @@ content.
 Matching ignores `alive`. A dead row is still a candidate, which keeps its
 parents matching; after the pass the render expands every dead block, so a
 deleted fold reappears inline.
+
+### Loose identity
+
+The same turn does not always arrive as the same bytes: a client that switches
+wire protocol re-renders its history, so one lane leaves tool-call markup
+(`<|DSML| ...>`) in an assistant text that another lane parsed away, and one lane
+keeps a trailing blank line that another trims. Every unit therefore has two
+identities: the exact one (`unit.Hash`) and a loose one (`unit.LooseHash`) that
+drops tool-call markup, trailing blanks and blank-line runs, keeping intra-line
+spacing (an indentation change is a content change).
+
+A row stores both sequences. The matcher walks the exact sequence first and
+consults `byLooseLast` plus the loose sequence only where the exact one
+disagrees, so a strict hit always wins and nothing changes for a conversation
+that never switches protocol. A fold that only held in loose space is counted
+and logged (`[units] loose rescue units=N`), and a divergence line says whether
+it was `kept` or `broken`. Rows written before migration 0018 have empty loose
+columns and keep matching exactly as they did.
 
 ## Tool semantics (per downstream request)
 

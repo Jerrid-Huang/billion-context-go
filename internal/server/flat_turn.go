@@ -39,6 +39,12 @@ func (s *Server) prepareFlatTurn(scope, lane string, contextLimit int, messages 
 	s.compareUnits(scope, session)
 	s.logf("[flat] scope=%s source=%d messages=%d source_tokens=%d tokens=%d limit=%d blocks=%d covered=%d",
 		scope, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.ContextLimit, turn.MatchedBlocks, turn.CoveredMessages)
+	// A loose match is how a block survives a request that renders the same turn
+	// differently, so it is worth a line of its own: it is the one place where the
+	// view keeps a fold the exact identity no longer supports.
+	if view := session.View(); view.Rescued > 0 {
+		s.logf("[units] scope=%s loose rescue units=%d", scope, view.Rescued)
+	}
 	return turn
 }
 

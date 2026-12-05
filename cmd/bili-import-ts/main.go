@@ -264,7 +264,9 @@ func importSession(msgs []msgRow, blocks []blockRow, media map[int64]string) ([]
 			fmt.Fprintf(os.Stderr, "skip %s: %v\n", row.BlockID, err)
 			continue
 		}
-		blk := flatledger.NewBlock(refs[:len(refs)-1], refs[len(refs)-1], p.Summary, len(p.Summary)/4+1)
+		// An imported row carries no loose identity: the TS tree stored exact
+		// unit hashes only, so the row matches exactly like a pre-loose row.
+		blk := flatledger.NewBlock(refs[:len(refs)-1], refs[len(refs)-1], nil, flatledger.Hash{}, p.Summary, len(p.Summary)/4+1)
 		// TS marks superseded blocks active=0. The new renderer expands a dead
 		// block back to its raw messages, so importing those blocks dead makes
 		// the engine re-compress every range it just replaced. Imported blocks

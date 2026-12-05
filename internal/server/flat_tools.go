@@ -24,6 +24,7 @@ func flatCompressBlock(view flatView, firstElement, lastElement int, summaryText
 		return flatledger.Block{}, fmt.Errorf("range includes the newest visible element; fold consumed history, never the current turn")
 	}
 	hashes := append([]flatledger.Hash{}, view.Elements[firstElement:lastElement+1]...)
+	loose := append([]flatledger.Hash{}, view.Loose[firstElement:lastElement+1]...)
 	last := hashes[len(hashes)-1]
 	if owner, ok := view.Ledger.LastIDOwner(last); ok {
 		return flatledger.Block{}, fmt.Errorf("the last unit of this range already ends %s; fold a range that ends elsewhere", flatBlockLabel(view, owner))
@@ -32,7 +33,9 @@ func flatCompressBlock(view flatView, firstElement, lastElement int, summaryText
 	if summaryText == "" {
 		return flatledger.Block{}, fmt.Errorf("the summary is empty; every fold needs a self-contained summary")
 	}
-	return flatledger.NewBlock(hashes[:len(hashes)-1], last, summaryText, len([]byte(summaryText))/4+1), nil
+	// The row records the loose identity beside the exact one, so a later request
+	// that renders this range differently still folds it.
+	return flatledger.NewBlock(hashes[:len(hashes)-1], last, loose[:len(loose)-1], loose[len(loose)-1], summaryText, len([]byte(summaryText))/4+1), nil
 }
 
 // flatBlockLabel names a block the way this view does (bN), falling back to a

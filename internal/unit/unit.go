@@ -140,6 +140,11 @@ func hashContentType(ct core.MessageContentType) core.MessageContentType {
 type Table struct {
 	// IDs is one unit.Hash per unit, in source order of the unit heads.
 	IDs []string
+	// Loose is parallel to IDs: the render-tolerant identity of the same unit.
+	// The matcher falls back to it when the strict sequence fails, so a turn
+	// that arrived in another rendering (another wire protocol, another client)
+	// still matches the block built from it.
+	Loose []string
 	// UnitOf is parallel to the source messages: the unit each one belongs to.
 	UnitOf []int
 	// sources is parallel to IDs: the source message indexes, in order.
@@ -163,6 +168,7 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 	}
 	table := Table{
 		IDs:     make([]string, len(units)),
+		Loose:   make([]string, len(units)),
 		UnitOf:  make([]int, len(messages)),
 		sources: sources,
 	}
@@ -171,6 +177,7 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 	}
 	for unit := range units {
 		table.IDs[unit] = units[unit].Hash()
+		table.Loose[unit] = units[unit].LooseHash()
 		for _, at := range sources[unit] {
 			table.UnitOf[at] = unit
 		}
@@ -181,7 +188,15 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 // Hash is the protocol-neutral unit identity. There are deliberately no type
 // tags or length prefixes: fields are concatenated in fixed order, and tool
 // arguments are canonicalized before hashing.
-func (u Unit) Hash() string {
+func (u Unit) Hash() string { return u.hash(normalizeText) }
+
+// LooseHash is Hash with render-only differences removed: tool-call markup a
+// client kept when a lane could not parse it, trailing blanks and blank-line
+// runs. Two renderings of the same turn then share one identity, so a wire
+// switch cannot invalidate a block that both renderings produced.
+func (u Unit) LooseHash() string { return u.hash(looseText) }
+
+func (u Unit) hash(normalize func(string) string) string {
 	h := sha256.New()
 	switch u.Kind {
 	case KindTool:
@@ -194,7 +209,7 @@ func (u Unit) Hash() string {
 		// the client switches wire protocols.
 		if u.Result != nil {
 			h.Write([]byte{1})
-			io.WriteString(h, normalizeText(u.Result.TextBody()))
+			io.WriteString(h, normalize(u.Result.TextBody()))
 			for _, seed := range mediaSeeds(*u.Result) {
 				io.WriteString(h, seed)
 			}
@@ -207,7 +222,7 @@ func (u Unit) Hash() string {
 	default:
 		io.WriteString(h, string(u.Message.Role))
 		io.WriteString(h, string(hashContentType(u.Message.ContentType)))
-		io.WriteString(h, normalizeText(u.Message.TextBody()))
+		io.WriteString(h, normalize(u.Message.TextBody()))
 		for _, seed := range mediaSeeds(u.Message) {
 			io.WriteString(h, seed)
 		}
@@ -240,6 +255,98 @@ func normalizeText(text string) string {
 		return text
 	}
 	return norm.NFC.String(text)
+}
+
+// looseText drops what a wire protocol may add to the same turn without
+// changing it: tool-call markup a lane left in the text, trailing blanks and
+// blank-line runs. Intra-line spacing is kept, because an indentation change is
+// a content change.
+func looseText(text string) string {
+	text = normalizeText(text)
+	text = stripToolMarkup(text)
+	return trimBlankRuns(text)
+}
+
+// markupFences open a tool-call marker: the protocol name between two bars,
+// ASCII or full width, in the DSML framing some models emit as plain text.
+var markupFences = []string{"|DSML|", "\uff5cDSML\uff5c"}
+
+// stripToolMarkup removes the tool-call markers a lane leaves in the text when
+// it cannot parse them into a tool call. A marker opens with '<' and ends at the
+// first '>' on the same line; a marker that never closes is dropped to the end
+// of its line, which is exactly what a truncated stream leaves behind.
+func stripToolMarkup(text string) string {
+	if !strings.Contains(text, "DSML") {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	last := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] != '<' {
+			continue
+		}
+		end := markupEnd(text, i)
+		if end <= i {
+			continue
+		}
+		b.WriteString(text[last:i])
+		last = end
+		i = end - 1
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+// markupEnd reports the byte after the marker that starts at i, or 0 when the
+// text there is not one.
+func markupEnd(text string, i int) int {
+	rest := text[i:]
+	found := false
+	for _, fence := range markupFences {
+		if strings.HasPrefix(rest, "<"+fence) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 0
+	}
+	if end := strings.IndexByte(rest, '>'); end >= 0 {
+		return i + end + 1
+	}
+	if end := strings.IndexByte(rest, '\n'); end >= 0 {
+		return i + end
+	}
+	return len(text)
+}
+
+// trimBlankRuns strips trailing blanks from every line, drops leading and
+// trailing blank lines, and collapses a run of blank lines to one. A lane that
+// keeps the trailing newline and one that strips it must hash alike.
+func trimBlankRuns(text string) string {
+	if text == "" {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	blank := false
+	for _, line := range lines {
+		line = strings.TrimRight(line, " \t")
+		if line == "" {
+			blank = true
+			continue
+		}
+		if blank && len(out) > 0 {
+			out = append(out, "")
+		}
+		blank = false
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }
 
 func isASCII(s string) bool {

@@ -12,7 +12,11 @@ import (
 
 // unitBrief names one unit for the log without keeping its body.
 type unitBrief struct {
-	hash  flatledger.Hash
+	hash flatledger.Hash
+	// loose is the render-tolerant identity of the same unit. A divergence the
+	// loose identity still matches costs nothing, so the line says which kind it
+	// was: kept means the folds survived, broken means they did not.
+	loose flatledger.Hash
 	role  string
 	ctype string
 	tool  string
@@ -51,6 +55,9 @@ func (s *Server) compareUnits(scope string, session *flatSession) {
 			break
 		}
 		brief := unitBrief{hash: hash}
+		if i < len(view.Loose) {
+			brief.loose = view.Loose[i]
+		}
 		var srcs strings.Builder
 		for _, at := range view.Units.Messages(i) {
 			if at < 0 || at >= len(view.Clean) {
@@ -95,8 +102,12 @@ func (s *Server) compareUnits(scope string, session *flatSession) {
 	}
 	for i := 0; i < limit; i++ {
 		if prev.units[i].hash != units[i].hash {
-			s.logf("[units] scope=%s diverged at unit %d of %d: prev %s/%s/%s %q [%s] now %s/%s/%s %q [%s]",
-				scope, i, len(units),
+			verdict := "broken"
+			if prev.units[i].loose == units[i].loose && prev.units[i].loose != (flatledger.Hash{}) {
+				verdict = "kept"
+			}
+			s.logf("[units] scope=%s diverged at unit %d of %d (loose %s): prev %s/%s/%s %q [%s] now %s/%s/%s %q [%s]",
+				scope, i, len(units), verdict,
 				prev.units[i].role, prev.units[i].ctype, prev.units[i].tool, prev.units[i].text, prev.units[i].srcs,
 				units[i].role, units[i].ctype, units[i].tool, units[i].text, units[i].srcs)
 			return
