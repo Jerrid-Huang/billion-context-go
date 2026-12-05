@@ -64,7 +64,16 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 	units := make([]Unit, 0, len(messages))
 	sources := make([][]int, 0, len(messages))
 	pending := make(map[string]int)
+	// Reasoning never forms a unit of its own: a lane that carries it and one that
+	// drops it must produce the same sequence, so the message rides along with its
+	// neighbour (leading reasoning joins the next unit, trailing reasoning joins
+	// the last one).
+	var carried []int
 	for at, m := range messages {
+		if m.ContentType == core.ContentReasoning {
+			carried = append(carried, at)
+			continue
+		}
 		switch m.ContentType {
 		case core.ContentToolCall:
 			id := deref(m.ToolCallID)
@@ -74,7 +83,8 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 				}
 			}
 			units = append(units, Unit{Kind: KindTool, Call: m})
-			sources = append(sources, []int{at})
+			sources = append(sources, append(carried, at))
+			carried = nil
 			if id != "" {
 				pending[id] = len(units) - 1
 			}
@@ -89,17 +99,36 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 			}
 			copy := m
 			units[idx].Result = &copy
-			sources[idx] = append(sources[idx], at)
+			sources[idx] = append(sources[idx], append(carried, at)...)
+			carried = nil
 			delete(pending, id)
 		default:
 			units = append(units, Unit{Kind: KindMessage, Message: m})
-			sources = append(sources, []int{at})
+			sources = append(sources, append(carried, at))
+			carried = nil
 		}
+	}
+	if len(carried) > 0 {
+		if len(units) == 0 {
+			units = append(units, Unit{Kind: KindMessage, Message: messages[carried[0]]})
+			sources = append(sources, nil)
+		}
+		sources[len(sources)-1] = append(sources[len(sources)-1], carried...)
 	}
 	for id := range pending {
 		return nil, nil, fmt.Errorf("tool call %q has no result", id)
 	}
 	return units, sources, nil
+}
+
+// hashContentType folds the content types that differ only by transport: a
+// reasoning message and a text message with the same body must hash alike, or a
+// lane that carries reasoning would break every block a lane that drops it built.
+func hashContentType(ct core.MessageContentType) core.MessageContentType {
+	if ct == core.ContentReasoning {
+		return core.ContentText
+	}
+	return ct
 }
 
 // Table is the request described in unit space: one identity per unit, the
@@ -175,7 +204,7 @@ func (u Unit) Hash() string {
 		}
 	default:
 		io.WriteString(h, string(u.Message.Role))
-		io.WriteString(h, string(u.Message.ContentType))
+		io.WriteString(h, string(hashContentType(u.Message.ContentType)))
 		io.WriteString(h, normalizeText(u.Message.TextBody()))
 		for _, seed := range mediaSeeds(u.Message) {
 			io.WriteString(h, seed)
