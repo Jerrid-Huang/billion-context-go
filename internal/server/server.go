@@ -137,6 +137,10 @@ type Server struct {
 	inflightMu sync.Mutex
 	inflight   map[int64]inflightEntry
 	inflightID atomic.Int64
+	// unitTrail remembers each conversation's unit hashes so a request can log
+	// the first unit the next request no longer matches.
+	unitMu    sync.Mutex
+	unitTrail map[string]*unitTrail
 	// acpMu guards the per-conversation ACP locks: an ACP call processing a
 	// context is a write lock for it, and acpBusy feeds the console.
 	acpMu        sync.Mutex
