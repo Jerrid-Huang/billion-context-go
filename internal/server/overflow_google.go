@@ -140,6 +140,8 @@ func googleProbeText(body []byte) string {
 }
 
 func (s *Server) postProbeQuery(r *http.Request, body []byte, path, query string) (int, []byte, error) {
+	proc := s.beginInflight(scopeFromRequest(r), "probe")
+	defer s.endInflight(proc)
 	var last error
 	for attempt := 0; attempt < overflowRetryLimit; attempt++ {
 		if attempt > 0 {

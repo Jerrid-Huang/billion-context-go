@@ -278,6 +278,8 @@ func (s *Server) startEmergency(r *http.Request, turn *preparedTurn, run emergen
 	go func() {
 		defer cancel()
 		defer s.emergency.finish(job)
+		// The probes register themselves (postProbe/postProbeQuery), so the column
+		// counts the requests actually waiting on the provider, not the job.
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				s.logf("[emergency] scope=%s panic: %v", turn.Scope, recovered)

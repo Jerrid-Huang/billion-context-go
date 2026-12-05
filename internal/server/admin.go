@@ -104,7 +104,7 @@ func (s *Server) emergencyJobs() []map[string]any {
 			"started":       job.Started.Format(time.RFC3339),
 			"ageSeconds":    int(now.Sub(job.Started).Seconds()),
 			"contextTokens": job.SourceTokens,
-			"inflight":      s.inflightCount(job.Scope),
+			"inflight":      s.inflightProbeCount(job.Scope),
 		})
 	}
 	return out

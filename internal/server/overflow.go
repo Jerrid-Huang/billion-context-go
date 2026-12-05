@@ -30,10 +30,11 @@ import (
 // That preserves the prefix (and its cache) and matches the rule that the
 // relevant instruction is emphasized in the tail.
 const (
-	overflowFailureLimit = 3
-	overflowRetryLimit   = 3
-	overflowMinBudget    = 1024
-	overflowProbeOutput  = 8192
+	overflowFailureLimit  = 3
+	overflowRetryLimit    = 3
+	overflowMinBudget     = 1024
+	overflowProbeOutput   = 8192
+	overflowNoTextRetries = 3
 )
 
 var openAIOverflowInstruction = strings.Join([]string{
@@ -594,6 +595,10 @@ func sanitizeProbeWindow(messages []core.CoreMessage) []core.CoreMessage {
 // context-overflow status is returned immediately: it is the signal that drives
 // the budget backoff, not a transient failure.
 func (s *Server) postProbe(r *http.Request, body []byte, path string) (int, []byte, error) {
+	// The probe is an upstream request of its own: the console's in-flight
+	// column counts it while it waits on the provider.
+	proc := s.beginInflight(scopeFromRequest(r), "probe")
+	defer s.endInflight(proc)
 	var last error
 	for attempt := 0; attempt < overflowRetryLimit; attempt++ {
 		if attempt > 0 {
@@ -754,6 +759,7 @@ func (s *Server) anthropicOverflowCompress(r *http.Request, turn *preparedTurn, 
 	messages := s.renderAnthropicMessages(turn, cacheControls)
 	probes := 0
 	failures := 0
+	noText := 0
 	applied := false
 	feedback := ""
 	s.logf("[overflow] trigger scope=%s failed_body_chars=%d initial_l=%d lane=anthropic", turn.Scope, failedBodyChars, l)
@@ -852,7 +858,24 @@ func (s *Server) anthropicOverflowCompress(r *http.Request, turn *preparedTurn, 
 		text, parseErr := anthropicProbeText(respBody)
 		if parseErr != nil {
 			feedback = ""
-			s.logf("[overflow] probe-decode scope=%s n=%d err=%v lane=anthropic", turn.Scope, probes, parseErr)
+			s.logf("[overflow] probe-decode scope=%s n=%d err=%v lane=anthropic body=%s", turn.Scope, probes, parseErr, truncateForLog(string(respBody), 200))
+			// A response without a single text block usually means the probe body was
+			// more than the model could read: halve the budget and ask again instead
+			// of burning a failure on a body size this loop controls.
+			if noText < overflowNoTextRetries {
+				next := utf8.RuneCount(body) / 2
+				if next >= l {
+					next = l / 2
+				}
+				if next < overflowMinBudget {
+					next = overflowMinBudget
+				}
+				if next < l {
+					noText++
+					l = next
+					continue
+				}
+			}
 			if failErr := overflowFailure(&failures, "decode probe: "+parseErr.Error()); failErr != nil {
 				return messages, false, failErr
 			}

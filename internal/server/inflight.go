@@ -102,6 +102,20 @@ func (s *Server) inflightCount(scope string) int {
 	return count
 }
 
+// inflightProbeCount reports how many emergency probes of a scope are waiting
+// on the provider right now.
+func (s *Server) inflightProbeCount(scope string) int {
+	s.inflightMu.Lock()
+	defer s.inflightMu.Unlock()
+	count := 0
+	for _, entry := range s.inflight {
+		if entry.scope == scope && entry.lane == "probe" {
+			count++
+		}
+	}
+	return count
+}
+
 // requestsReport lists every request inside the pipeline plus, in agent mode,
 // every finished request whose view is retained. The console renders it as a
 // live table; proxy mode always reports upstream for a row, so the UI hides
