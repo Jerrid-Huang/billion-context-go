@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"billioncontext/internal/core"
@@ -187,14 +188,15 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 
 // Hash is the protocol-neutral unit identity. There are deliberately no type
 // tags or length prefixes: fields are concatenated in fixed order, and tool
-// arguments are canonicalized before hashing.
-func (u Unit) Hash() string { return u.hash(normalizeText) }
+// arguments are canonicalized before hashing. The identity is the loose one: a
+// wire switch must never change it, so render-only differences (tool-call
+// markup, every whitespace rune) are removed before hashing.
+func (u Unit) Hash() string { return u.hash(looseText) }
 
-// LooseHash is Hash with render-only differences removed: tool-call markup a
-// client kept when a lane could not parse it, trailing blanks and blank-line
-// runs. Two renderings of the same turn then share one identity, so a wire
-// switch cannot invalidate a block that both renderings produced.
-func (u Unit) LooseHash() string { return u.hash(looseText) }
+// LooseHash is Hash under its old name. The two identities were merged when the
+// strict one proved unable to survive a protocol switch; the method and the
+// stored loose columns stay so existing rows keep their shape.
+func (u Unit) LooseHash() string { return u.Hash() }
 
 func (u Unit) hash(normalize func(string) string) string {
 	h := sha256.New()
@@ -258,13 +260,71 @@ func normalizeText(text string) string {
 }
 
 // looseText drops what a wire protocol may add to the same turn without
-// changing it: tool-call markup a lane left in the text, trailing blanks and
-// blank-line runs. Intra-line spacing is kept, because an indentation change is
-// a content change.
+// changing it: tool-call markup a lane left in the text, and every whitespace
+// rune. Markup goes first because an unterminated marker runs to the end of its
+// line, which only newline removal would hide.
 func looseText(text string) string {
 	text = normalizeText(text)
 	text = stripToolMarkup(text)
-	return trimBlankRuns(text)
+	return stripWhitespace(text)
+}
+
+// asciiSpace is the ASCII half of the whitespace table, so the common case never
+// decodes a rune.
+var asciiSpace = func() [256]bool {
+	var table [256]bool
+	for r := rune(0); r < 128; r++ {
+		table[r] = unicode.IsSpace(r)
+	}
+	return table
+}()
+
+// stripWhitespace removes every whitespace rune, ASCII and Unicode alike. The
+// text is decoded as UTF-8 rather than scanned per byte so the multi-byte
+// spaces (U+00A0, U+3000, U+2028, ...) that different encoders emit for the same
+// layout all hash alike; zero-width formatting characters that render as
+// nothing are dropped with them. A byte that is not valid UTF-8 is kept as it
+// is, so a non-UTF-8 payload still hashes deterministically.
+func stripWhitespace(text string) string {
+	if text == "" {
+		return text
+	}
+	clean := true
+	for i := 0; i < len(text); i++ {
+		if text[i] >= utf8.RuneSelf || asciiSpace[text[i]] {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.WriteByte(text[i])
+			i++
+			continue
+		}
+		if !isSpaceRune(r) {
+			b.WriteString(text[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// isSpaceRune reports whether a rune is layout, not content.
+func isSpaceRune(r rune) bool {
+	switch r {
+	case '\uFEFF', '\u200B':
+		// Zero-width no-break space and zero-width space: invisible, emitted
+		// by some encoders, never content.
+		return true
+	}
+	return unicode.IsSpace(r)
 }
 
 // markupFences open a tool-call marker: the protocol name between two bars,
@@ -322,31 +382,6 @@ func markupEnd(text string, i int) int {
 		return i + end
 	}
 	return len(text)
-}
-
-// trimBlankRuns strips trailing blanks from every line, drops leading and
-// trailing blank lines, and collapses a run of blank lines to one. A lane that
-// keeps the trailing newline and one that strips it must hash alike.
-func trimBlankRuns(text string) string {
-	if text == "" {
-		return text
-	}
-	lines := strings.Split(text, "\n")
-	out := make([]string, 0, len(lines))
-	blank := false
-	for _, line := range lines {
-		line = strings.TrimRight(line, " \t")
-		if line == "" {
-			blank = true
-			continue
-		}
-		if blank && len(out) > 0 {
-			out = append(out, "")
-		}
-		blank = false
-		out = append(out, line)
-	}
-	return strings.Join(out, "\n")
 }
 
 func isASCII(s string) bool {

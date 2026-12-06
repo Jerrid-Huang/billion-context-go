@@ -61,19 +61,22 @@ deleted fold reappears inline.
 
 The same turn does not always arrive as the same bytes: a client that switches
 wire protocol re-renders its history, so one lane leaves tool-call markup
-(`<|DSML| ...>`) in an assistant text that another lane parsed away, and one lane
-keeps a trailing blank line that another trims. Every unit therefore has two
-identities: the exact one (`unit.Hash`) and a loose one (`unit.LooseHash`) that
-drops tool-call markup, trailing blanks and blank-line runs, keeping intra-line
-spacing (an indentation change is a content change).
+(`<|DSML| ...>`) in an assistant text that another lane parsed away, and lanes
+disagree about spaces, tabs, newlines and the Unicode spaces different encoders
+emit for the same layout. `unit.Hash` therefore hashes a loose form of the text:
+tool-call markup is dropped and every whitespace rune is removed, decoded as
+UTF-8 so U+00A0, U+3000 and U+2028 fall with the ASCII ones (a byte that is not
+valid UTF-8 is kept, so a non-UTF-8 payload still hashes deterministically).
+`unit.LooseHash` is the same value under its old name.
 
-A row stores both sequences. The matcher walks the exact sequence first and
-consults `byLooseLast` plus the loose sequence only where the exact one
-disagrees, so a strict hit always wins and nothing changes for a conversation
-that never switches protocol. A fold that only held in loose space is counted
-and logged (`[units] loose rescue units=N`), and a divergence line says whether
-it was `kept` or `broken`. Rows written before migration 0018 have empty loose
-columns and keep matching exactly as they did.
+The rows still store both sequences and the matcher still tries the exact one
+before `byLooseLast`, but with the two identities equal the loose pass is the
+same walk: the split is kept because the storage format and the rescue log stay
+as they were. A fold that only held in loose space is counted and logged
+(`[units] loose rescue units=N`), and a divergence line says whether it was
+`kept` or `broken`. Rows written before this identity change hold hashes the
+current renderer no longer produces: the ledger was rebuilt from live traffic
+rather than migrated.
 
 ## Tool semantics (per downstream request)
 
