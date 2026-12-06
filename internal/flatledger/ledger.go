@@ -90,12 +90,46 @@ type Ledger struct {
 	byID        map[Hash]Block
 }
 
+// splitSpan distributes a block's covered span over its sequence: a nested block
+// takes its own leaf count and the last element absorbs the remainder, so the
+// pieces always add up to the span the matcher consumed.
+func (l *Ledger) splitSpan(sequence []Hash, span int) []int {
+	spans := make([]int, len(sequence))
+	total := 0
+	for i, hash := range sequence {
+		size := l.leafCount(hash, 0)
+		if i == len(sequence)-1 {
+			size = span - total
+		}
+		if size < 0 {
+			size = 0
+		}
+		spans[i] = size
+		total += size
+	}
+	return spans
+}
+
+// leafCount is how many source units a hash stands for: one for a unit, the sum
+// of its children for a block.
+func (l *Ledger) leafCount(hash Hash, depth int) int {
+	block, ok := l.byID[hash]
+	if !ok || depth > 64 {
+		return 1
+	}
+	total := 0
+	for _, child := range block.Sequence() {
+		total += l.leafCount(child, depth+1)
+	}
+	return total
+}
+
 // Render is the full pass the proxy uses: match, then expand every dead block
 // that is still visible, then number the blocks that remain visible.
 func (l *Ledger) Render(input []Hash, loose []Hash) Result {
 	matched := l.Match(input, loose)
-	view := l.expandDead(matched.Output, map[Hash]bool{}, 0)
-	result := Result{Output: view, Rescued: matched.Rescued}
+	view, spans := l.expandDead(matched.Output, matched.Spans, map[Hash]bool{}, 0)
+	result := Result{Output: view, Spans: spans, Rescued: matched.Rescued}
 	seen := make(map[Hash]bool, len(view))
 	for _, hash := range view {
 		block, ok := l.byID[hash]
@@ -110,21 +144,25 @@ func (l *Ledger) Render(input []Hash, loose []Hash) Result {
 
 // expandDead replaces a dead block's id by its sequence, recursively: the view a
 // provider sees never contains a block the ledger no longer stands behind.
-func (l *Ledger) expandDead(output []Hash, seen map[Hash]bool, depth int) []Hash {
+func (l *Ledger) expandDead(output []Hash, spans []int, seen map[Hash]bool, depth int) ([]Hash, []int) {
 	if depth > 64 {
-		return output
+		return output, spans
 	}
 	expanded := make([]Hash, 0, len(output))
-	for _, hash := range output {
+	expandedSpans := make([]int, 0, len(spans))
+	for i, hash := range output {
 		block, ok := l.byID[hash]
 		if !ok || block.Alive || seen[hash] {
 			expanded = append(expanded, hash)
+			expandedSpans = append(expandedSpans, spans[i])
 			continue
 		}
 		seen[hash] = true
-		expanded = append(expanded, l.expandDead(block.Sequence(), seen, depth+1)...)
+		inner, innerSpans := l.expandDead(block.Sequence(), l.splitSpan(block.Sequence(), spans[i]), seen, depth+1)
+		expanded = append(expanded, inner...)
+		expandedSpans = append(expandedSpans, innerSpans...)
 	}
-	return expanded
+	return expanded, expandedSpans
 }
 
 // New indexes the rows. Every row is a match candidate; alive only decides
@@ -228,6 +266,11 @@ type Result struct {
 	// Loose is parallel to Output: the loose identity of each element, zero for
 	// a block token (a block is matched through its units when expanded).
 	Loose []Hash
+	// Spans is parallel to Output: how many source units each element covers.
+	// A raw unit covers one; a block covers the units the matcher consumed to
+	// fold it. The view walks input positions by these numbers, so the walk can
+	// never drift from what the matcher actually matched.
+	Spans []int
 	Hits  []Hit
 	// Rescued counts the units that matched only in loose space: a block that
 	// would have died on a re-rendering and did not.
@@ -268,6 +311,7 @@ func (l *Ledger) Match(input []Hash, loose []Hash) Result {
 	result := Result{
 		Output: make([]Hash, 0, len(input)),
 		Loose:  make([]Hash, 0, len(input)),
+		Spans:  make([]int, 0, len(input)),
 	}
 	for i, hash := range input {
 		var looseHash Hash
@@ -276,6 +320,7 @@ func (l *Ledger) Match(input []Hash, loose []Hash) Result {
 		}
 		result.Output = append(result.Output, hash)
 		result.Loose = append(result.Loose, looseHash)
+		result.Spans = append(result.Spans, 1)
 		run.foldTail(&result, 0)
 	}
 	// Visible blocks are the ones whose ID survives in the view; a block folded
@@ -330,8 +375,13 @@ func (m *matcher) fold(result *Result, candidate Block, depth int) bool {
 	if !span.ok || span.used != len(sequence) {
 		return false
 	}
+	covered := 0
+	for _, size := range result.Spans[len(result.Spans)-span.elems:] {
+		covered += size
+	}
 	result.Output = append(result.Output[:len(result.Output)-span.elems], candidate.ID())
 	result.Loose = append(result.Loose[:len(result.Loose)-span.elems], Hash{})
+	result.Spans = append(result.Spans[:len(result.Spans)-span.elems], covered)
 	m.rescued += span.loose
 	m.foldTail(result, depth+1)
 	return true

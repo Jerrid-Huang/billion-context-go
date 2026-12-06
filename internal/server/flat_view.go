@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"strings"
 
 	"billioncontext/internal/core"
 	"billioncontext/internal/flatledger"
@@ -89,6 +90,21 @@ func buildFlatView(source []core.CoreMessage, ledger *flatledger.Ledger, numberi
 	return buildFlatViewClean(source, ledger, numbering)
 }
 
+// joinHead and joinTail compact a coverage trace for a diagnostic message.
+func joinHead(shapes []string, n int) string {
+	if len(shapes) > n {
+		shapes = shapes[:n]
+	}
+	return strings.Join(shapes, " ")
+}
+
+func joinTail(shapes []string, n int) string {
+	if len(shapes) <= n {
+		return "-"
+	}
+	return strings.Join(shapes[len(shapes)-n:], " ")
+}
+
 // buildFlatViewClean renders a source that is already inbound-clean. A flat
 // session stores exactly that form, so refreshing a request must not clean it a
 // second time: the copy is tens of megabytes for a large transcript and buys
@@ -145,21 +161,6 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 		Ledger:       ledger,
 		LastUserUnit: lastUserUnit,
 	}
-	var countUnits func(id flatledger.Hash, depth int) int
-	countUnits = func(id flatledger.Hash, depth int) int {
-		if depth > 64 {
-			return 1
-		}
-		block, ok := ledger.Lookup(id)
-		if !ok {
-			return 1
-		}
-		total := 0
-		for _, hash := range block.Sequence() {
-			total += countUnits(hash, depth+1)
-		}
-		return total
-	}
 	// Assign every source message to the element that renders it. Elements stay
 	// in matcher order; a unit's call and result need not be adjacent in the
 	// source (call A, call B, result A, result B), so rendering walks elements
@@ -175,12 +176,18 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 	}
 	infos := make([]elementInfo, 0, len(result.Output))
 	inputPos := 0
-	for _, hash := range result.Output {
+	// shapes records the coverage of every element (B<units>@<cumulative>,
+	// U@<cumulative>) so an overrun names the element that ate the budget.
+	shapes := make([]string, 0, len(result.Output))
+	for j, hash := range result.Output {
 		if block, ok := ledger.Lookup(hash); ok {
 			number := numbering.number(hash)
-			covered := countUnits(hash, 0)
+			want := result.Spans[j]
+			covered := want
+			mark := ""
 			if inputPos+covered > len(hashes) {
 				covered = len(hashes) - inputPos
+				mark = "!"
 			}
 			element := len(infos)
 			unitIndexes := make([]int, 0, covered)
@@ -195,6 +202,7 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 				}
 			}
 			inputPos += covered
+			shapes = append(shapes, fmt.Sprintf("B%d@%d%s", want, inputPos, mark))
 			view.Blocks = append(view.Blocks, flatViewBlock{Number: number, Block: block, Units: unitIndexes, Element: element})
 			infos = append(infos, elementInfo{unit: -1, number: number, block: block})
 			view.Elements = append(view.Elements, block.ID())
@@ -202,10 +210,15 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 			continue
 		}
 		if inputPos >= len(hashes) {
-			return flatView{}, fmt.Errorf("flat view: matcher produced more units than the input")
+			return flatView{}, fmt.Errorf("flat view: matcher produced more units than the input (units=%d elements=%d pos=%d first=[%s] last=[%s])", len(hashes), len(result.Output), inputPos, joinHead(shapes, 10), joinTail(shapes, 16))
 		}
 		u := inputPos
-		inputPos++
+		step := result.Spans[j]
+		if step < 1 {
+			step = 1
+		}
+		inputPos += step
+		shapes = append(shapes, fmt.Sprintf("U@%d", inputPos))
 		element := len(infos)
 		for _, at := range table.Messages(u) {
 			if elementOf[at] >= 0 {
