@@ -23,9 +23,6 @@ const (
 	// overflowParallelProbeTimeout caps one chunk probe. Without it a stalled
 	// upstream call blocks the whole batch, because the batch is applied at once.
 	overflowParallelProbeTimeout = 3 * time.Minute
-	// overflowParallelMaxWindows keeps one batch to a bounded number of upstream
-	// calls even for a transcript with hundreds of chunks.
-	overflowParallelMaxWindows = 32
 )
 
 // overflowWindow is one disjoint slice of the compressible prefix that can be
@@ -136,7 +133,9 @@ func (s *Server) parallelOpenAIOverflowRemainder(r *http.Request, turn *prepared
 	if budget < 4096 {
 		budget = 4096
 	}
-	windows := splitOverflowWindows(turn.Messages, turn.Compressible, start, end, budget, overflowParallelMaxWindows)
+	// No window cap: every chunk of the compressible prefix joins one batch, so a
+	// very large transcript folds in a single parallel pass.
+	windows := splitOverflowWindows(turn.Messages, turn.Compressible, start, end, budget, 0)
 	if len(windows) < 2 {
 		return 0, nil
 	}
@@ -207,7 +206,7 @@ func splitOverflowWindows(messages []core.CoreMessage, compressible []bool, star
 		end = len(messages)
 	}
 	windows := make([]overflowWindow, 0, 8)
-	for pos := start; pos < end && len(windows) < maxWindows; {
+	for pos := start; pos < end && (maxWindows <= 0 || len(windows) < maxWindows); {
 		aligned := alignProbeStart(messages, pos)
 		if aligned < start {
 			aligned = start

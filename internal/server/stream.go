@@ -423,14 +423,15 @@ func (s *Server) serveAnthropicStream(w http.ResponseWriter, r *http.Request, ra
 			return
 		}
 		if isContextOverflow(resp.StatusCode, body) && overflowAttempts < overflowRetryLimit {
-			updated, applied, oerr := s.anthropicOverflowCompress(r, turn, rawBody, system, cacheControls, utf8.RuneCount(roundBody))
+			applied, oerr := s.anthropicFold(r, turn, rawBody, system, cacheControls, utf8.RuneCount(roundBody))
 			if oerr != nil {
 				s.logf("[overflow] compress failed: %v", oerr)
-			} else if applied {
+			} else if applied > 0 {
 				overflowAttempts++
 				tail := messages[headLen:]
-				messages = append(updated, tail...)
-				headLen = len(updated)
+				rendered := s.renderAnthropicMessages(turn, cacheControls)
+				messages = append(rendered, tail...)
+				headLen = len(rendered)
 				s.logf("[overflow] retry scope=%s attempts=%d head=%d tail=%d lane=anthropic-stream", turn.Scope, overflowAttempts, headLen, len(tail))
 				continue
 			}
@@ -559,12 +560,12 @@ func (s *Server) serveAnthropicStream(w http.ResponseWriter, r *http.Request, ra
 				return
 			}
 			if isContextOverflow(nextResp.StatusCode, errBody) && overflowAttempts < overflowRetryLimit {
-				updated, applied, oerr := s.anthropicOverflowCompress(r, turn, rawBody, system, cacheControls, utf8.RuneCount(body))
+				applied, oerr := s.anthropicFold(r, turn, rawBody, system, cacheControls, utf8.RuneCount(body))
 				if oerr != nil {
 					s.logf("[overflow] compress failed: %v", oerr)
-				} else if applied {
+				} else if applied > 0 {
 					overflowAttempts++
-					messages = updated
+					messages = s.renderAnthropicMessages(turn, cacheControls)
 					s.logf("[overflow] retry scope=%s round=%d attempts=%d lane=anthropic-stream", turn.Scope, round, overflowAttempts)
 					continue
 				}

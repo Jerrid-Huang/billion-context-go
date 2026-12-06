@@ -162,10 +162,10 @@ func (s *Server) serveOpenAITurn(w http.ResponseWriter, r *http.Request, req *op
 				return
 			}
 			if isContextOverflow(resp.StatusCode, respBody) && overflowAttempts < 3 {
-				applied, oerr := s.openAIOverflowCompress(r, turn, rawBody, systemText, utf8.RuneCount(outbound))
+				applied, oerr := s.foldOpenAI(r, turn, rawBody, systemText, utf8.RuneCount(outbound))
 				if oerr != nil {
 					s.logf("[overflow] scope=%s status=%d failed: %v", turn.Scope, resp.StatusCode, oerr)
-				} else if applied {
+				} else if applied > 0 {
 					overflowAttempts++
 					messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, headLen)
 					s.logf("[overflow] scope=%s retry=%d status=%d", turn.Scope, overflowAttempts, resp.StatusCode)

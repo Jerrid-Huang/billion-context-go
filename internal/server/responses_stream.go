@@ -386,14 +386,16 @@ func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, ra
 			return
 		}
 		if isContextOverflow(upstream.StatusCode, responseBody) && overflowAttempts < overflowRetryLimit {
-			fresh, applied, oerr := s.responsesOverflowCompress(r, turn, rawBody, projection, utf8.RuneCount(body))
+			applied, oerr := s.foldResponses(r, turn, rawBody, projection, utf8.RuneCount(body))
 			if oerr != nil {
 				s.logf("[overflow] responses stream recovery: %v", oerr)
 			}
-			if applied {
-				head = fresh
-				overflowAttempts++
-				continue
+			if applied > 0 {
+				if rendered, rerr := s.renderResponsesItems(turn, projection); rerr == nil {
+					head = rendered
+					overflowAttempts++
+					continue
+				}
 			}
 		}
 		relayBytes(w, upstream.StatusCode, upstream.Header, responseBody)
@@ -541,16 +543,18 @@ func (s *Server) serveResponsesStream(w http.ResponseWriter, r *http.Request, ra
 				return
 			}
 			if isContextOverflow(loopResp.StatusCode, responseBody) && overflowAttempts < overflowRetryLimit {
-				fresh, applied, oerr := s.responsesOverflowCompress(r, turn, rawBody, projection, utf8.RuneCount(loopBody))
+				applied, oerr := s.foldResponses(r, turn, rawBody, projection, utf8.RuneCount(loopBody))
 				if oerr != nil {
 					s.logf("[overflow] responses stream loop recovery: %v", oerr)
 				}
-				if applied {
-					tail := items[headLen:]
-					items = append(fresh, tail...)
-					headLen = len(fresh)
-					overflowAttempts++
-					continue
+				if applied > 0 {
+					if rendered, rerr := s.renderResponsesItems(turn, projection); rerr == nil {
+						tail := items[headLen:]
+						items = append(rendered, tail...)
+						headLen = len(rendered)
+						overflowAttempts++
+						continue
+					}
 				}
 			}
 			run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": string(responseBody)}})

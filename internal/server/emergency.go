@@ -439,8 +439,8 @@ func cloneRawStringMap(in map[string]jsonkit.RawMessage) map[string]jsonkit.RawM
 func (s *Server) startOpenAIEmergencyJob(r *http.Request, turn *preparedTurn, rawBody map[string]jsonkit.RawMessage, systemText string, failedChars int) bool {
 	body := cloneRawMap(rawBody)
 	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (bool, error) {
-		applied, err := s.openAIOverflowCompress(request, cloned, body, systemText, failedChars)
-		return applied, err
+		applied, err := s.foldOpenAI(request, cloned, body, systemText, failedChars)
+		return applied > 0, err
 	})
 }
 
@@ -454,8 +454,8 @@ func (s *Server) startAnthropicEmergencyJob(r *http.Request, turn *preparedTurn,
 	systemCopy := cloneRaw(system)
 	cacheCopy := cloneRawStringMap(cacheControls)
 	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (bool, error) {
-		_, applied, err := s.anthropicOverflowCompress(request, cloned, body, systemCopy, cacheCopy, failedChars)
-		return applied, err
+		applied, err := s.anthropicFold(request, cloned, body, systemCopy, cacheCopy, failedChars)
+		return applied > 0, err
 	})
 }
 
@@ -475,8 +475,8 @@ func (s *Server) startResponsesEmergencyJob(r *http.Request, turn *preparedTurn,
 			return false, fmt.Errorf("decode responses emergency body: %w", decodeErr)
 		}
 		projection := responses.ResponsesToCore(req)
-		_, applied, err := s.responsesOverflowCompress(request, cloned, body, projection, failedChars)
-		return applied, err
+		applied, err := s.foldResponses(request, cloned, body, projection, failedChars)
+		return applied > 0, err
 	}), nil
 }
 
@@ -493,8 +493,8 @@ func (s *Server) triggerResponsesEmergency(w http.ResponseWriter, r *http.Reques
 func (s *Server) startGoogleEmergencyJob(r *http.Request, turn *preparedTurn, rawBody map[string]jsonkit.RawMessage, model, clientSystem, staticSystem string, failedChars int) bool {
 	body := cloneRawMap(rawBody)
 	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (bool, error) {
-		_, applied, err := s.googleOverflowCompress(request, cloned, body, model, clientSystem, staticSystem, failedChars)
-		return applied, err
+		applied, err := s.foldGoogle(request, cloned, body, model, clientSystem, staticSystem, failedChars)
+		return applied > 0, err
 	})
 }
 

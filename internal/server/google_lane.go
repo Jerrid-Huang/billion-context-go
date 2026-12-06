@@ -116,11 +116,12 @@ func (s *Server) serveGoogleTurn(w http.ResponseWriter, r *http.Request, turn *p
 				return
 			}
 			if isContextOverflow(resp.StatusCode, respBody) && overflowAttempts < overflowRetryLimit {
-				fresh, applied, oerr := s.googleOverflowCompress(r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(roundBody))
+				applied, oerr := s.foldGoogle(r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(roundBody))
 				if oerr != nil {
 					s.logf("[overflow] google recovery: %v", oerr)
 				}
-				if applied {
+				if applied > 0 {
+					fresh := s.renderGoogleContents(turn, model)
 					tail := contents[headLen:]
 					contents = append(fresh, tail...)
 					headLen = len(fresh)

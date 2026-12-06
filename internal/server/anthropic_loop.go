@@ -100,12 +100,12 @@ func (s *Server) serveTurn(w http.ResponseWriter, r *http.Request, req *anthropi
 				return
 			}
 			if isContextOverflow(resp.StatusCode, respBody) && overflowAttempts < overflowRetryLimit {
-				updated, applied, oerr := s.anthropicOverflowCompress(r, turn, rawBody, systemOut, cacheControls, utf8.RuneCount(roundBody))
+				applied, oerr := s.anthropicFold(r, turn, rawBody, systemOut, cacheControls, utf8.RuneCount(roundBody))
 				if oerr != nil {
 					s.logf("[overflow] compress failed: %v", oerr)
-				} else if applied {
+				} else if applied > 0 {
 					overflowAttempts++
-					messages = updated
+					messages = s.renderAnthropicMessages(turn, cacheControls)
 					notes = notes[:0]
 					s.logf("[overflow] retry scope=%s round=%d attempts=%d body_chars=%d", turn.Scope, round, overflowAttempts, utf8.RuneCount(roundBody))
 					continue

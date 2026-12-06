@@ -124,11 +124,12 @@ func (s *Server) serveGoogleStream(w http.ResponseWriter, r *http.Request, rawBo
 			return
 		}
 		if isContextOverflow(resp.StatusCode, body) && overflowAttempts < overflowRetryLimit {
-			fresh, applied, oerr := s.googleOverflowCompress(r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(roundBody))
+			applied, oerr := s.foldGoogle(r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(roundBody))
 			if oerr != nil {
 				s.logf("[overflow] google stream recovery: %v", oerr)
 			}
-			if applied {
+			if applied > 0 {
+				fresh := s.renderGoogleContents(turn, model)
 				tail := contents[headLen:]
 				contents = append(fresh, tail...)
 				headLen = len(fresh)
@@ -241,11 +242,12 @@ func (s *Server) serveGoogleStream(w http.ResponseWriter, r *http.Request, rawBo
 				return
 			}
 			if isContextOverflow(loopResp.StatusCode, respBody) && overflowAttempts < overflowRetryLimit {
-				fresh, applied, oerr := s.googleOverflowCompress(r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(body))
+				applied, oerr := s.foldGoogle(r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(body))
 				if oerr != nil {
 					s.logf("[overflow] google stream loop recovery: %v", oerr)
 				}
-				if applied {
+				if applied > 0 {
+					fresh := s.renderGoogleContents(turn, model)
 					tail := contents[headLen:]
 					contents = append(fresh, tail...)
 					headLen = len(fresh)

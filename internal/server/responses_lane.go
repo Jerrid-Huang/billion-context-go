@@ -151,16 +151,18 @@ func (s *Server) serveResponsesTurn(w http.ResponseWriter, r *http.Request, req 
 				return
 			}
 			if isContextOverflow(upstream.StatusCode, responseBody) && overflowAttempts < overflowRetryLimit {
-				head, applied, oerr := s.responsesOverflowCompress(r, turn, rawBody, projection, utf8.RuneCount(roundBody))
+				applied, oerr := s.foldResponses(r, turn, rawBody, projection, utf8.RuneCount(roundBody))
 				if oerr != nil {
 					s.logf("[overflow] responses recovery: %v", oerr)
 				}
-				if applied {
-					tail := items[headLen:]
-					items = append(head, tail...)
-					headLen = len(head)
-					overflowAttempts++
-					continue
+				if applied > 0 {
+					if head, rerr := s.renderResponsesItems(turn, projection); rerr == nil {
+						tail := items[headLen:]
+						items = append(head, tail...)
+						headLen = len(head)
+						overflowAttempts++
+						continue
+					}
 				}
 			}
 			relayBytes(w, upstream.StatusCode, upstream.Header, responseBody)
