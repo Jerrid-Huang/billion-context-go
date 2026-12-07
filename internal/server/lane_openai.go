@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 
 	"billioncontext/internal/jsonkit"
@@ -22,6 +23,12 @@ type openAILane struct {
 	headLen  int
 	streams  bool
 	last     openAIUpstreamResponse
+	// streaming state
+	header        openAIStreamHeader
+	nextToolIndex int
+	lastFinish    string
+	lastUsage     jsonkit.RawMessage
+	compat        bool
 }
 
 func (l *openAILane) name() string { return "openai" }
@@ -29,7 +36,93 @@ func (l *openAILane) name() string { return "openai" }
 func (l *openAILane) Streams() bool { return l.streams }
 
 func (l *openAILane) Stream(w http.ResponseWriter, r *http.Request, turn *preparedTurn) {
-	l.s.serveOpenAIStream(w, r, l.req, l.rawBody, l.messages, l.tools, turn, l.system)
+	l.s.serveStreamLoop(w, r, l, l, turn)
+}
+
+// StreamBody encodes the current view as a streaming completion request.
+func (l *openAILane) StreamBody(turn *preparedTurn) ([]byte, error) {
+	return openai.EncodeRequestBody(l.rawBody, l.messages, l.tools, true)
+}
+
+// Open posts the streaming body upstream.
+func (l *openAILane) Open(r *http.Request, body []byte) (*http.Response, error) {
+	return l.s.postUpstreamPath(r, body, wirePath(r, openAIChatPath))
+}
+
+// Start writes the SSE response headers.
+func (l *openAILane) Start(w http.ResponseWriter, r *http.Request) http.Flusher {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Del("Content-Length")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	return flusher
+}
+
+// Round reads and relays one chunked round.
+func (l *openAILane) Round(w http.ResponseWriter, flusher http.Flusher, resp *http.Response, turn *preparedTurn, first bool) streamRound {
+	res := l.s.readOpenAIStreamRound(w, flusher, resp, l.s.acpMatcher(turn), &l.header, first, &l.nextToolIndex)
+	if len(res.usage) > 0 {
+		l.s.recordUsage("openai", res.usage)
+		l.lastUsage = res.usage
+	}
+	l.lastFinish = res.finish
+	l.compat = res.compat
+	if res.compat {
+		return streamRound{Done: true}
+	}
+	if res.readErr != nil {
+		l.s.logf("[stream] read: %v", res.readErr)
+	}
+	if !res.seen {
+		return streamRound{Stop: true}
+	}
+	if l.header.id == "" {
+		l.header.id = fmt.Sprintf("chatcmpl-%d", l.header.created)
+	}
+	callNames := make([]string, 0, len(res.ordered))
+	for _, call := range res.ordered {
+		callNames = append(callNames, call.Function.Name)
+	}
+	acpNames := make([]string, 0, len(res.acpCalls))
+	for _, call := range res.acpCalls {
+		acpNames = append(acpNames, call.Name)
+	}
+	l.s.logf("[stream] calls=%d call_names=%v acp_calls=%d acp_names=%v client_tool=%v finish=%q", len(res.ordered), callNames, len(res.acpCalls), acpNames, res.clientTool, res.finish)
+	acpOnly := len(res.acpCalls) > 0 && !res.clientTool
+	return streamRound{Calls: res.acpCalls, ClientTool: res.clientTool, Done: !acpOnly}
+}
+
+// Finish emits the closing chunk and the [DONE] sentinel.
+func (l *openAILane) Finish(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn) {
+	if !l.compat {
+		l.s.writeOpenAIStreamFinish(w, flusher, l.header, l.lastFinish, l.lastUsage)
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// FinishLimit emits the max-rounds fallback and closes the completion.
+func (l *openAILane) FinishLimit(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn) {
+	limitText := fmt.Sprintf("The compression tool loop reached its %d-round limit; returning control to the client.", l.s.maxRounds)
+	openAIStreamSend(w, flusher, openAIChunk(l.header, map[string]any{"content": limitText}, nil))
+	l.s.writeOpenAIStreamFinish(w, flusher, l.header, "stop", l.lastUsage)
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// Fail emits an error chunk and closes the completion.
+func (l *openAILane) Fail(w http.ResponseWriter, flusher http.Flusher, message string) {
+	payload, _ := jsonkit.Marshal(map[string]any{"error": map[string]any{"type": "compression_loop_failed", "message": message}})
+	openAIStreamSendRaw(w, flusher, payload)
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
 }
 
 func (l *openAILane) Render(turn *preparedTurn) (*preparedTurn, error) {

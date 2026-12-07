@@ -3,6 +3,8 @@ package server
 import (
 	"net/http"
 
+	"fmt"
+
 	"billioncontext/internal/jsonkit"
 	"billioncontext/internal/wire/anthropic"
 )
@@ -19,6 +21,11 @@ type anthropicLane struct {
 	tools         []jsonkit.RawMessage
 	messages      []anthropic.AnthropicWireMessage
 	last          upstreamMessage
+	// streaming state
+	nextLocal   int
+	lastRound   anthropicStreamRound
+	lastUsage   jsonkit.RawMessage
+	totalOutput int64
 }
 
 func (l *anthropicLane) name() string { return "anthropic" }
@@ -28,7 +35,81 @@ func (l *anthropicLane) Streams() bool {
 }
 
 func (l *anthropicLane) Stream(w http.ResponseWriter, r *http.Request, turn *preparedTurn) {
-	l.s.serveAnthropicStream(w, r, l.rawBody, l.systemOut, l.tools, l.messages, l.cacheControls, turn)
+	l.s.serveStreamLoop(w, r, l, l, turn)
+}
+
+// StreamBody encodes the current view as a streaming request.
+func (l *anthropicLane) StreamBody(turn *preparedTurn) ([]byte, error) {
+	return buildOutboundBodyStream(l.rawBody, l.systemOut, l.tools, l.messages)
+}
+
+// Open posts the streaming body upstream.
+func (l *anthropicLane) Open(r *http.Request, body []byte) (*http.Response, error) {
+	return l.s.postUpstream(r, body)
+}
+
+// Start writes the SSE response headers.
+func (l *anthropicLane) Start(w http.ResponseWriter, r *http.Request) http.Flusher {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Del("Content-Length")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	return flusher
+}
+
+// Round reads and relays one SSE round.
+func (l *anthropicLane) Round(w http.ResponseWriter, flusher http.Flusher, resp *http.Response, turn *preparedTurn, first bool) streamRound {
+	res := l.s.readAnthropicStreamRound(w, flusher, resp, l.s.acpMatcher(turn), first, &l.nextLocal)
+	l.lastRound = res
+	if len(res.usage) > 0 {
+		l.s.recordUsage("anthropic", res.usage)
+		l.lastUsage = res.usage
+		l.totalOutput += usageOutputTokens(res.usage)
+	}
+	if res.aborted || !res.messageSeen {
+		return streamRound{Stop: true}
+	}
+	if res.readErr != nil && res.finishRaw == nil {
+		l.s.logf("[server] streaming upstream: %v", res.readErr)
+		sseError(w, flusher, "api_error", "upstream stream ended before a finish reason")
+		return streamRound{Stop: true}
+	}
+	acpOnly := len(res.acpCalls) > 0 && !res.clientTool
+	return streamRound{Calls: res.acpCalls, ClientTool: res.clientTool, Done: !acpOnly}
+}
+
+// Finish emits the closing message_delta of a normal end.
+func (l *anthropicLane) Finish(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn) {
+	reason := l.lastRound.synthetic
+	if l.lastRound.finishRaw != nil {
+		var payload struct {
+			Delta struct {
+				StopReason string `json:"stop_reason"`
+			} `json:"delta"`
+		}
+		_ = jsonkit.Unmarshal(l.lastRound.finishRaw, &payload)
+		if payload.Delta.StopReason != "" {
+			reason = payload.Delta.StopReason
+		}
+	}
+	if reason == "" {
+		reason = "end_turn"
+	}
+	emitMessageDelta(w, flusher, reason, withOutputTokens(l.lastUsage, l.totalOutput))
+}
+
+// FinishLimit emits the max-rounds fallback text.
+func (l *anthropicLane) FinishLimit(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn) {
+	text := fmt.Sprintf("The compression tool loop reached its %d-round limit; returning control to the client.", l.s.maxRounds)
+	emitOneBlock(w, flusher, l.nextLocal, contentBlock{Type: "text", Text: text}, nil)
+	l.nextLocal++
+	emitMessageDelta(w, flusher, "end_turn", withOutputTokens(l.lastUsage, l.totalOutput))
+}
+
+// Fail emits an error frame and ends the stream.
+func (l *anthropicLane) Fail(w http.ResponseWriter, flusher http.Flusher, message string) {
+	sseError(w, flusher, "compression_loop_failed", message)
 }
 
 func (l *anthropicLane) Render(turn *preparedTurn) (*preparedTurn, error) {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strings"
 
 	"billioncontext/internal/jsonkit"
 	"billioncontext/internal/wire/google"
@@ -22,13 +23,69 @@ type googleLane struct {
 	headLen       int
 	streamed      bool
 	last          *google.GoogleContent
+	// streaming state
+	writer     *googleStreamWriter
+	lastStream googleStreamRound
 }
 
 func (l *googleLane) name() string  { return "google" }
 func (l *googleLane) Streams() bool { return l.streamed }
 
 func (l *googleLane) Stream(w http.ResponseWriter, r *http.Request, turn *preparedTurn) {
-	l.s.serveGoogleStream(w, r, l.rawBody, l.contents, l.clientSystem, l.staticSystem, l.model, l.upstreamPath, l.upstreamQuery, turn)
+	l.upstreamPath = googleStreamUpstreamPath(l.upstreamPath)
+	l.upstreamQuery = googleEnsureSSE(l.upstreamQuery)
+	l.s.serveStreamLoop(w, r, l, l, turn)
+}
+
+// StreamBody encodes the current view as a streaming Gemini request.
+func (l *googleLane) StreamBody(turn *preparedTurn) ([]byte, error) {
+	return l.s.buildGoogleOutboundBody(l.rawBody, l.contents, l.clientSystem, l.staticSystem, turn.PluginMode)
+}
+
+// Open posts the streaming body upstream.
+func (l *googleLane) Open(r *http.Request, body []byte) (*http.Response, error) {
+	return l.s.postUpstreamPathQuery(r, body, l.upstreamPath, l.upstreamQuery)
+}
+
+// Start opens the array or SSE writer.
+func (l *googleLane) Start(w http.ResponseWriter, r *http.Request) http.Flusher {
+	l.writer = newGoogleStreamWriter(w, strings.EqualFold(r.URL.Query().Get("alt"), "sse"))
+	l.writer.start()
+	return l.writer.flusher
+}
+
+// Round reads and relays one Gemini round.
+func (l *googleLane) Round(w http.ResponseWriter, flusher http.Flusher, resp *http.Response, turn *preparedTurn, first bool) streamRound {
+	res := l.s.readGoogleStreamRound(l.writer, resp, l.s.acpMatcher(turn))
+	l.lastStream = res
+	l.s.recordGoogleUsage(res.tail)
+	if res.compat || !res.seen {
+		l.writer.end()
+		return streamRound{Stop: true}
+	}
+	l.s.logf("[stream] google round calls=%d client_tool=%v tail_bytes=%d", len(res.calls), res.clientTool, len(res.tail))
+	return streamRound{Calls: res.calls, ClientTool: res.clientTool}
+}
+
+// Finish writes the held tail frame and closes the stream.
+func (l *googleLane) Finish(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn) {
+	l.writer.frame(l.lastStream.tail)
+	l.writer.end()
+}
+
+// FinishLimit writes the max-rounds fallback frame.
+func (l *googleLane) FinishLimit(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn) {
+	if limited, err := googleLimitResponse(l.s.maxRounds); err == nil {
+		l.writer.frame(limited)
+	}
+	l.writer.end()
+}
+
+// Fail writes an error frame and closes the stream.
+func (l *googleLane) Fail(w http.ResponseWriter, flusher http.Flusher, message string) {
+	frame, _ := jsonkit.Marshal(map[string]any{"error": map[string]any{"code": 500, "message": message, "status": "INTERNAL"}})
+	l.writer.frame(frame)
+	l.writer.end()
 }
 
 func (l *googleLane) Render(turn *preparedTurn) (*preparedTurn, error) {

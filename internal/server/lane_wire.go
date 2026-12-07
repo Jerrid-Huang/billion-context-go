@@ -200,3 +200,161 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 	}
 	lane.Relay(w, finalStatus, finalHeader, finalBody)
 }
+
+// streamRound is one upstream round of a streaming lane, reduced to what the
+// shared driver needs.
+type streamRound struct {
+	// Calls are the proxy-owned tool calls the model asked for.
+	Calls []acpCall
+	// ClientTool reports that the round also ends a client-visible tool turn.
+	ClientTool bool
+	// Done means the model ended its turn: the driver emits the closing frames
+	// and stops.
+	Done bool
+	// Stop means the driver must return without writing anything else (the
+	// client went away, or the lane already wrote an error frame).
+	Stop bool
+}
+
+// streamLane is the streaming half of a lane: post the stream body, read and
+// relay one round, and emit the closing frames. The driver owns the rounds, the
+// ACP interception, the overflow fold, the failure accounting and the limits.
+type streamLane interface {
+	// StreamBody encodes the current view with stream=true.
+	StreamBody(turn *preparedTurn) ([]byte, error)
+	// Open posts the body and returns the SSE response.
+	Open(r *http.Request, body []byte) (*http.Response, error)
+	// Start writes the response headers and any opening frame, and returns the
+	// flusher the lane wants the driver to pass back.
+	Start(w http.ResponseWriter, r *http.Request) http.Flusher
+	// Round reads one SSE round, relays its visible content and reports it.
+	Round(w http.ResponseWriter, flusher http.Flusher, resp *http.Response, turn *preparedTurn, first bool) streamRound
+	// Finish emits the closing frames of a normal end.
+	Finish(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn)
+	// FinishLimit emits the max-rounds fallback.
+	FinishLimit(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn)
+	// Fail emits an error frame and ends the stream.
+	Fail(w http.ResponseWriter, flusher http.Flusher, message string)
+}
+
+// serveStreamLoop is the one streaming driver: guards, rounds, ACP
+// interception, overflow fold, accounting and limits. A lane only posts the
+// body, reads and relays one round and writes the closing frames.
+func (s *Server) serveStreamLoop(w http.ResponseWriter, r *http.Request, lane laneWire, stream streamLane, turn *preparedTurn) {
+	if s.asyncEmergency && s.emergencyBusy(w, turn) {
+		return
+	}
+	if s.beingCompressed(w, turn) {
+		return
+	}
+	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency()) {
+		lane.Emergency(w, r, turn, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
+		return
+	}
+	var (
+		started bool
+		err     error
+	)
+	flusher, _ := w.(http.Flusher)
+	overflowAttempts := 0
+	failedRounds := 0
+	for round := 1; ; round++ {
+		body, buildErr := stream.StreamBody(turn)
+		if buildErr != nil {
+			s.logf("[server] build streaming outbound body: %v", buildErr)
+			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound request")
+			return
+		}
+		bodyChars := utf8.RuneCount(body)
+		resp, postErr := stream.Open(r, body)
+		lane.Release(body)
+		if postErr != nil {
+			s.logf("[server] streaming upstream request: %v", postErr)
+			s.writeUpstreamFailure(w, postErr)
+			return
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			errBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if s.asyncEmergency && emergencyStatus(resp.StatusCode, errBody) {
+				lane.Emergency(w, r, turn, bodyChars, resp.StatusCode)
+				return
+			}
+			if isContextOverflow(resp.StatusCode, errBody) && overflowAttempts < overflowRetryLimit {
+				applied, foldErr := lane.Fold(r, turn, bodyChars)
+				if foldErr != nil {
+					s.logf("[overflow] compress failed: %v", foldErr)
+				} else if applied > 0 {
+					overflowAttempts++
+					turn, err = lane.Render(turn)
+					if err != nil {
+						s.logf("[overflow] render failed: %v", err)
+						writeError(w, http.StatusInternalServerError, "api_error", "failed to render the compressed request")
+						return
+					}
+					s.logf("[overflow] retry scope=%s attempts=%d lane=%s", turn.Scope, overflowAttempts, lane.name())
+					continue
+				}
+			}
+			lane.Relay(w, resp.StatusCode, resp.Header, errBody)
+			return
+		}
+		if !started {
+			flusher = stream.Start(w, r)
+			started = true
+		}
+		rnd := stream.Round(w, flusher, resp, turn, round == 1)
+		_ = resp.Body.Close()
+		if rnd.Stop {
+			return
+		}
+		acpOnly := len(rnd.Calls) > 0 && !rnd.ClientTool
+		if !acpOnly {
+			if rnd.ClientTool && len(rnd.Calls) > 0 && turn.Flat != nil {
+				_, _ = s.applyFlatRound(turn, rnd.Calls)
+			}
+			stream.Finish(w, flusher, turn)
+			return
+		}
+		if round >= s.maxRounds {
+			stream.FinishLimit(w, flusher, turn)
+			return
+		}
+		if turn.Flat != nil {
+			progress, roundNotes := s.applyFlatRound(turn, rnd.Calls)
+			if !progress {
+				failedRounds++
+			} else {
+				failedRounds = 0
+			}
+			if failedRounds >= acpFailureLimit {
+				stream.Fail(w, flusher, acpGiveUpMessage)
+				return
+			}
+			turn.Notes = roundNotes
+			turn, err = lane.Render(turn)
+			if err != nil {
+				s.logf("[compression] render failed: %v", err)
+				stream.Fail(w, flusher, "the compression loop could not render the compressed request")
+				return
+			}
+			continue
+		}
+		next, progress, replayErr := lane.Replay(turn, rnd.Calls)
+		if replayErr != nil {
+			s.logf("[compression] replay failed: %v", replayErr)
+			stream.Fail(w, flusher, "the compression loop could not rebuild the request")
+			return
+		}
+		turn = next
+		if progress {
+			failedRounds = 0
+		} else {
+			failedRounds++
+		}
+		if failedRounds >= acpFailureLimit {
+			stream.Fail(w, flusher, acpGiveUpMessage)
+			return
+		}
+	}
+}
