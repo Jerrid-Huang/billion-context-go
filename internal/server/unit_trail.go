@@ -26,6 +26,9 @@ type unitBrief struct {
 	// consumes. A diverged unit then names the message that changed instead of
 	// only showing the first characters of the first one.
 	srcs string
+	// texts keeps the exact text of every source message (bounded) so a
+	// divergence can print the bytes that differ instead of only a digest.
+	texts []string
 }
 
 type unitTrail struct {
@@ -34,10 +37,49 @@ type unitTrail struct {
 }
 
 const (
-	unitTrailUnits = 50000
-	unitTrailText  = 96
-	unitTrailTTL   = 30 * time.Minute
+	unitTrailUnits    = 50000
+	unitTrailText     = 96
+	unitTrailFullText = 8192
+	unitTrailTTL      = 30 * time.Minute
 )
+
+// boundText keeps at most limit bytes of s.
+func boundText(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	return s[:limit]
+}
+
+// unitTextDiff prints the first differing bytes of every message the two
+// versions of a unit share, so a divergence names the exact change instead of
+// only its length.
+func unitTextDiff(prev, now unitBrief) string {
+	var out strings.Builder
+	for m := 0; m < len(prev.texts) && m < len(now.texts); m++ {
+		if prev.texts[m] == now.texts[m] {
+			continue
+		}
+		at := 0
+		for at < len(prev.texts[m]) && at < len(now.texts[m]) && prev.texts[m][at] == now.texts[m][at] {
+			at++
+		}
+		start := at - 24
+		if start < 0 {
+			start = 0
+		}
+		endPrev := at + 48
+		if endPrev > len(prev.texts[m]) {
+			endPrev = len(prev.texts[m])
+		}
+		endNow := at + 48
+		if endNow > len(now.texts[m]) {
+			endNow = len(now.texts[m])
+		}
+		fmt.Fprintf(&out, " msg%d@%d prev=%q now=%q", m, at, prev.texts[m][start:endPrev], now.texts[m][start:endNow])
+	}
+	return out.String()
+}
 
 // compareUnits remembers the unit sequence of one request and logs the first
 // position where it differs from the previous request of the same conversation.
@@ -76,6 +118,7 @@ func (s *Server) compareUnits(scope string, session *flatSession) {
 			if brief.text == "" && message.Text != nil {
 				brief.text = oneLine(*message.Text, unitTrailText)
 			}
+			brief.texts = append(brief.texts, boundText(message.TextBody(), unitTrailFullText))
 			writeSourceDigest(&srcs, message)
 		}
 		brief.srcs = srcs.String()
@@ -106,10 +149,11 @@ func (s *Server) compareUnits(scope string, session *flatSession) {
 			if prev.units[i].loose == units[i].loose && prev.units[i].loose != (flatledger.Hash{}) {
 				verdict = "kept"
 			}
-			s.logf("[units] scope=%s diverged at unit %d of %d (loose %s): prev %s/%s/%s %q [%s] now %s/%s/%s %q [%s]",
+			s.logf("[units] scope=%s diverged at unit %d of %d (loose %s): prev %s/%s/%s %q [%s] now %s/%s/%s %q [%s]%s",
 				scope, i, len(units), verdict,
 				prev.units[i].role, prev.units[i].ctype, prev.units[i].tool, prev.units[i].text, prev.units[i].srcs,
-				units[i].role, units[i].ctype, units[i].tool, units[i].text, units[i].srcs)
+				units[i].role, units[i].ctype, units[i].tool, units[i].text, units[i].srcs,
+				unitTextDiff(prev.units[i], units[i]))
 			return
 		}
 	}
