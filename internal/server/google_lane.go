@@ -5,11 +5,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
-	"unicode/utf8"
 
 	"billioncontext/internal/acp"
 	"billioncontext/internal/wire/google"
@@ -58,173 +56,23 @@ func (s *Server) ServeGoogle(w http.ResponseWriter, r *http.Request) {
 // against the non-streaming upstream endpoint, and renders the final reply in
 // the shape the client requested.
 func (s *Server) serveGoogleTurn(w http.ResponseWriter, r *http.Request, turn *preparedTurn, rawBody map[string]jsonkit.RawMessage, model, clientSystem string) {
-	if s.asyncEmergency && s.emergencyBusy(w, turn) {
+	lane := &googleLane{
+		s:             s,
+		rawBody:       rawBody,
+		model:         model,
+		clientSystem:  clientSystem,
+		staticSystem:  turn.System,
+		upstreamPath:  googleUpstreamPath(r.URL.Path),
+		upstreamQuery: googleUpstreamQuery(r.URL.Query()),
+		streamed:      googleClientStreams(r),
+	}
+	rendered, rerr := lane.Render(turn)
+	if rerr != nil {
+		s.logf("[server] render google view: %v", rerr)
+		writeError(w, http.StatusInternalServerError, "api_error", "failed to render the request")
 		return
 	}
-	if s.beingCompressed(w, turn) {
-		return
-	}
-	match := s.acpMatcher(turn)
-	contents := google.CoreToGoogle(s.rescaleOutboundLane(turn.Messages, turn.Source, turn.Lane), model)
-	headLen := len(contents)
-	overflowAttempts := 0
-	failedRounds := 0
-
-	staticSystem := turn.System
-	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency()) {
-		s.triggerGoogleEmergency(w, r, turn, rawBody, model, clientSystem, staticSystem, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
-		return
-	}
-	upstreamPath := googleUpstreamPath(r.URL.Path)
-	upstreamQuery := googleUpstreamQuery(r.URL.Query())
-
-	if googleClientStreams(r) {
-		s.serveGoogleStream(w, r, rawBody, contents, clientSystem, staticSystem, model, upstreamPath, upstreamQuery, turn)
-		return
-	}
-
-	var (
-		finalBody   []byte
-		finalStatus int
-		finalHeader http.Header
-	)
-
-	for round := 1; ; round++ {
-		roundBody, err := s.buildGoogleOutboundBody(rawBody, contents, clientSystem, staticSystem, turn.PluginMode)
-		if err != nil {
-			s.logf("[server] build outbound google body: %v", err)
-			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound request")
-			return
-		}
-
-		resp, err := s.postUpstreamPathQuery(r, roundBody, upstreamPath, upstreamQuery)
-		if err != nil {
-			s.logf("[server] upstream google request: %v", err)
-			s.writeUpstreamFailure(w, err)
-			return
-		}
-		respBody, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			s.logf("[server] read upstream google response: %v", readErr)
-			writeError(w, http.StatusBadGateway, "api_error", "failed to read upstream response")
-			return
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			if s.asyncEmergency && emergencyStatus(resp.StatusCode, respBody) {
-				s.triggerGoogleEmergency(w, r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(roundBody), resp.StatusCode)
-				return
-			}
-			if isContextOverflow(resp.StatusCode, respBody) && overflowAttempts < overflowRetryLimit {
-				applied, oerr := s.foldGoogle(r, turn, rawBody, model, clientSystem, staticSystem, utf8.RuneCount(roundBody))
-				if oerr != nil {
-					s.logf("[overflow] google recovery: %v", oerr)
-				}
-				if applied > 0 {
-					fresh := s.renderGoogleContents(turn, model)
-					tail := contents[headLen:]
-					contents = append(fresh, tail...)
-					headLen = len(fresh)
-					overflowAttempts++
-					continue
-				}
-			}
-			relayBytes(w, resp.StatusCode, resp.Header, respBody)
-			return
-		}
-
-		s.recordGoogleUsage(respBody)
-		content, calls, clientTool, err := s.inspectGoogleResponse(respBody, match)
-		if err != nil {
-			s.logf("[server] decode upstream google response: %v", err)
-			writeError(w, http.StatusBadGateway, "api_error", "invalid upstream response")
-			return
-		}
-		if turn.Flat != nil && clientTool && len(calls) > 0 {
-			_, _ = s.applyFlatRound(turn, calls)
-			respBody = stripGoogleACPParts(respBody, match)
-		}
-		if clientTool || len(calls) == 0 {
-			finalBody, finalStatus, finalHeader = respBody, resp.StatusCode, resp.Header
-			break
-		}
-		if round >= s.maxRounds {
-			limited, err := googleLimitResponse(s.maxRounds)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "api_error", "failed to encode loop-limit response")
-				return
-			}
-			finalBody, finalStatus, finalHeader = limited, http.StatusOK, resp.Header
-			break
-		}
-
-		if turn.Flat != nil {
-			progress, roundNotes := s.applyFlatRound(turn, calls)
-			if !progress {
-				failedRounds++
-			} else {
-				failedRounds = 0
-			}
-			if failedRounds >= acpFailureLimit {
-				s.logf("[loop] scope=%s round=%d gave up after %d rounds without an applied call", turn.Scope, round, failedRounds)
-				writeError(w, http.StatusInternalServerError, "compression_loop_failed", acpGiveUpMessage)
-				return
-			}
-			turn.Notes = roundNotes
-			turn = s.refreshPreparedTurn(turn)
-			contents = google.CoreToGoogle(s.rescaleOutboundLane(turn.Messages, turn.Source, turn.Lane), model)
-			headLen = len(contents)
-			continue
-		}
-
-		contents = append(contents, googleContentForReplay(content))
-		parts := make([]google.GooglePart, 0, len(calls))
-		for _, call := range calls {
-			text, _, image := s.executeTurnTool(call, turn)
-			parts = append(parts, googleFunctionResponsePart(call.Name, text))
-			if image != nil {
-				parts = append(parts, googleImagePart(image))
-			}
-		}
-		contents = append(contents, google.GoogleContent{
-			Role:         googleStrPtr("user"),
-			Parts:        parts,
-			PartsPresent: true,
-		})
-	}
-
-	if !googleClientStreams(r) {
-		relayBytes(w, finalStatus, finalHeader, finalBody)
-		return
-	}
-
-	// The upstream reply is a single JSON object. Synthesize the streaming
-	// shape the client asked for: SSE frames when alt=sse, otherwise a JSON
-	// array with one element.
-	compact := bytes.Buffer{}
-	if err := jsonkit.Compact(&compact, finalBody); err != nil {
-		compact.Reset()
-		compact.Write(finalBody)
-	}
-	copyResponseHeaders(w.Header(), finalHeader)
-	flusher, _ := w.(http.Flusher)
-	if strings.EqualFold(r.URL.Query().Get("alt"), "sse") {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("data: "))
-		_, _ = w.Write(compact.Bytes())
-		_, _ = w.Write([]byte("\n\n"))
-		if flusher != nil {
-			flusher.Flush()
-		}
-	} else {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("["))
-		_, _ = w.Write(compact.Bytes())
-		_, _ = w.Write([]byte("]"))
-	}
+	s.serveTurnLoop(w, r, lane, rendered)
 }
 
 // buildGoogleOutboundBody starts from the client's raw body so unrelated fields

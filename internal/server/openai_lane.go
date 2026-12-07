@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"billioncontext/internal/acp"
 	"billioncontext/internal/wire/openai"
@@ -100,25 +99,9 @@ func (s *Server) ServeOpenAI(w http.ResponseWriter, r *http.Request) {
 // serveOpenAITurn builds the outbound request, runs the ACP tool loop, and
 // relays or synthesizes the client response.
 func (s *Server) serveOpenAITurn(w http.ResponseWriter, r *http.Request, req *openai.OpenAIRequestBody, rawBody map[string]jsonkit.RawMessage, systemText string, turn *preparedTurn) {
-	if s.asyncEmergency && s.emergencyBusy(w, turn) {
-		return
-	}
-	if s.beingCompressed(w, turn) {
-		return
-	}
-	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency()) {
-		s.triggerOpenAIEmergency(w, r, turn, rawBody, systemText, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
-		return
-	}
-	match := s.acpMatcher(turn)
 	clientStreams := openAIClientStreams(req, rawBody)
 	s.logf("[turn] scope=%s source=%d messages=%d source_tokens=%d tokens=%d limit=%d blocks=%d matched=%d unmatched=%d covered=%d stream=%v", turn.Scope, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.ContextLimit, turn.MatchedBlocks+turn.UnmatchedBlocks, turn.MatchedBlocks, turn.UnmatchedBlocks, turn.CoveredMessages, clientStreams)
-
-	head, _ := s.rerenderOpenAIHead(turn, systemText)
-	messages := head
-	headLen := len(head)
-
-	var tools []jsonkit.RawMessage
+	lane := &openAILane{s: s, req: req, rawBody: rawBody, system: systemText, streams: clientStreams}
 	if !turn.PluginMode {
 		merged, err := s.openAIOutboundTools(req.Tools)
 		if err != nil {
@@ -126,155 +109,15 @@ func (s *Server) serveOpenAITurn(w http.ResponseWriter, r *http.Request, req *op
 			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound tools")
 			return
 		}
-		tools = merged
+		lane.tools = merged
 	}
-
-	if clientStreams {
-		s.serveOpenAIStream(w, r, req, rawBody, messages, tools, turn, systemText)
+	rendered, rerr := lane.Render(turn)
+	if rerr != nil {
+		s.logf("[server] render OpenAI request: %v", rerr)
+		writeError(w, http.StatusInternalServerError, "api_error", "failed to render the request")
 		return
 	}
-
-	overflowAttempts := 0
-	failedRounds := 0
-	for round := 1; ; {
-		outbound, err := openai.EncodeRequestBody(rawBody, messages, tools, false)
-		if err != nil {
-			s.logf("[server] build outbound body: %v", err)
-			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound request")
-			return
-		}
-		resp, err := s.postUpstreamPath(r, outbound, wirePath(r, openAIChatPath))
-		if err != nil {
-			s.logf("[server] upstream request: %v", err)
-			s.writeUpstreamFailure(w, err)
-			return
-		}
-		respBody, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			s.logf("[server] read upstream response: %v", readErr)
-			writeError(w, http.StatusBadGateway, "api_error", "failed to read upstream response")
-			return
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			if s.asyncEmergency && emergencyStatus(resp.StatusCode, respBody) {
-				s.triggerOpenAIEmergency(w, r, turn, rawBody, systemText, utf8.RuneCount(outbound), resp.StatusCode)
-				return
-			}
-			if isContextOverflow(resp.StatusCode, respBody) && overflowAttempts < 3 {
-				applied, oerr := s.foldOpenAI(r, turn, rawBody, systemText, utf8.RuneCount(outbound))
-				if oerr != nil {
-					s.logf("[overflow] scope=%s status=%d failed: %v", turn.Scope, resp.StatusCode, oerr)
-				} else if applied > 0 {
-					overflowAttempts++
-					messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, headLen)
-					s.logf("[overflow] scope=%s retry=%d status=%d", turn.Scope, overflowAttempts, resp.StatusCode)
-					continue
-				} else {
-					s.logf("[overflow] scope=%s status=%d no compression applied", turn.Scope, resp.StatusCode)
-				}
-			}
-			relayBytes(w, resp.StatusCode, resp.Header, respBody)
-			return
-		}
-
-		var parsed openAIUpstreamResponse
-		if err := jsonkit.Unmarshal(respBody, &parsed); err != nil || len(parsed.Choices) == 0 {
-			s.logf("[server] decode upstream response: %v", err)
-			writeError(w, http.StatusBadGateway, "api_error", "invalid upstream response")
-			return
-		}
-		s.recordUsage("openai", parsed.Usage)
-		message := parsed.Choices[0].Message
-
-		calls, clientTool := openAIToolCallSplit(message, match)
-		if turn.Flat != nil && clientTool && len(calls) > 0 {
-			// Mixed round: run the proxy-owned calls, then hand the client
-			// tool call back without the blocks the host cannot execute.
-			_, _ = s.applyFlatRound(turn, calls)
-			respBody = stripOpenAIAcpToolCalls(respBody, match)
-		}
-		if clientTool || len(calls) == 0 {
-			relayBytes(w, resp.StatusCode, resp.Header, respBody)
-			return
-		}
-
-		if round >= s.maxRounds {
-			limitText := fmt.Sprintf("The compression loop reached its %d-round limit before the model stopped requesting ACP tools. No further tool calls were executed; the conversation state has been saved. Continue with your current task.", s.maxRounds)
-			limitBody, err := openAILoopLimitBody(parsed, req.Model, limitText)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "api_error", "failed to encode loop-limit response")
-				return
-			}
-			relayBytes(w, http.StatusOK, resp.Header, limitBody)
-			return
-		}
-
-		if turn.Flat != nil {
-			progress, roundNotes := s.applyFlatRound(turn, calls)
-			if !progress {
-				failedRounds++
-			} else {
-				failedRounds = 0
-			}
-			if failedRounds >= acpFailureLimit {
-				s.logf("[loop] scope=%s round=%d gave up after %d rounds without an applied call", turn.Scope, round, failedRounds)
-				writeError(w, http.StatusInternalServerError, "compression_loop_failed", acpGiveUpMessage)
-				return
-			}
-			// No tool echo: the calls already took effect in the ledger, and the
-			// next request is a fresh render of the inbound conversation.
-			turn.Notes = roundNotes
-			messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, len(messages))
-			round++
-			continue
-		}
-
-		results := make([]string, 0, len(calls))
-		images := make([]*toolImage, 0, len(calls))
-		for _, call := range calls {
-			text, _, image := s.executeTurnTool(call, turn)
-			results = append(results, text)
-			images = append(images, image)
-		}
-
-		messages = append(messages, openAIAssistantEcho(message))
-		if len(message.ToolCalls) > 0 {
-			for i, call := range message.ToolCalls {
-				text := ""
-				if i < len(results) {
-					text = results[i]
-				}
-				messages = append(messages, openai.OpenAIMessage{
-					Role:       "tool",
-					ToolCallID: call.ID,
-					Content:    openAIStringContent(text),
-				})
-			}
-		} else if message.FunctionCall != nil {
-			text := ""
-			if len(results) > 0 {
-				text = results[0]
-			}
-			messages = append(messages, openai.OpenAIMessage{
-				Role:    "function",
-				Name:    message.FunctionCall.Name,
-				Content: openAIStringContent(text),
-			})
-		}
-		for i, image := range images {
-			if image != nil && i < len(results) {
-				messages = append(messages, openAIImageCarrier(results[i], image))
-			}
-		}
-
-		// TS re-renders the history on every round of the tool loop, so a
-		// compress executed above already shrinks the next upstream request of
-		// THIS turn. Replaying the inbound request against the updated state
-		// keeps the head fresh while the tool exchanges stay appended.
-		messages, headLen, turn = s.rerenderOpenAIWithTail(turn, systemText, messages, headLen)
-		round++
-	}
+	s.serveTurnLoop(w, r, lane, rendered)
 }
 
 // rerenderOpenAIWithTail rebuilds the rendered head against the current session

@@ -5,11 +5,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"billioncontext/internal/acp"
 	"billioncontext/internal/wire/responses"
@@ -81,29 +79,8 @@ func (s *Server) ServeResponses(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveResponsesTurn(w http.ResponseWriter, r *http.Request, req *responses.ResponsesRequestBody, rawBody map[string]jsonkit.RawMessage, projection responses.ResponsesProjection, turn *preparedTurn) {
-	if s.asyncEmergency && s.emergencyBusy(w, turn) {
-		return
-	}
-	if s.beingCompressed(w, turn) {
-		return
-	}
-	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency()) {
-		s.triggerResponsesEmergency(w, r, turn, rawBody, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
-		return
-	}
-	match := s.acpMatcher(turn)
-	items, err := s.renderResponsesItems(turn, projection)
-	if err != nil {
-		s.logf("[server] responses rebuild input: %v", err)
-		writeError(w, http.StatusInternalServerError, "api_error", "failed to rebuild response input")
-		return
-	}
-	headLen := len(items)
-
 	tools := req.Tools
 	if !turn.PluginMode {
-		// The host may declare the ACP tools natively; then its table is
-		// forwarded verbatim instead of merging the proxy's declarations.
 		merged, err := s.responsesOutboundTools(req.Tools)
 		if err != nil {
 			s.logf("[server] responses outbound tools: %v", err)
@@ -112,132 +89,20 @@ func (s *Server) serveResponsesTurn(w http.ResponseWriter, r *http.Request, req 
 		}
 		tools = merged
 	}
-
-	clientStreams := req.Stream != nil && *req.Stream
-	if clientStreams {
-		s.serveResponsesStream(w, r, rawBody, tools, turn, projection, items)
+	lane := &responsesLane{
+		s:          s,
+		rawBody:    rawBody,
+		projection: projection,
+		tools:      tools,
+		streamed:   req.Stream != nil && *req.Stream,
+	}
+	rendered, rerr := lane.Render(turn)
+	if rerr != nil {
+		s.logf("[server] responses rebuild input: %v", rerr)
+		writeError(w, http.StatusInternalServerError, "api_error", "failed to rebuild response input")
 		return
 	}
-
-	var finalBody []byte
-	var finalStatus int
-	var finalHeader http.Header
-	overflowAttempts := 0
-	failedRounds := 0
-
-	for round := 1; ; round++ {
-		roundBody, err := buildResponsesOutboundBody(rawBody, responsesItemsJSON(items), tools, false)
-		if err != nil {
-			s.logf("[server] responses outbound body: %v", err)
-			writeError(w, http.StatusInternalServerError, "api_error", "failed to build upstream request")
-			return
-		}
-		upstream, err := s.postUpstreamPath(r, roundBody, wirePath(r, responsesUpstreamPath))
-		if err != nil {
-			s.logf("[server] responses upstream request: %v", err)
-			s.writeUpstreamFailure(w, err)
-			return
-		}
-		responseBody, readErr := io.ReadAll(upstream.Body)
-		_ = upstream.Body.Close()
-		if readErr != nil {
-			s.logf("[server] responses upstream read: %v", readErr)
-			writeError(w, http.StatusBadGateway, "api_error", "failed to read upstream response")
-			return
-		}
-		if upstream.StatusCode < 200 || upstream.StatusCode >= 300 {
-			if s.asyncEmergency && emergencyStatus(upstream.StatusCode, responseBody) {
-				s.triggerResponsesEmergency(w, r, turn, rawBody, utf8.RuneCount(roundBody), upstream.StatusCode)
-				return
-			}
-			if isContextOverflow(upstream.StatusCode, responseBody) && overflowAttempts < overflowRetryLimit {
-				applied, oerr := s.foldResponses(r, turn, rawBody, projection, utf8.RuneCount(roundBody))
-				if oerr != nil {
-					s.logf("[overflow] responses recovery: %v", oerr)
-				}
-				if applied > 0 {
-					if head, rerr := s.renderResponsesItems(turn, projection); rerr == nil {
-						tail := items[headLen:]
-						items = append(head, tail...)
-						headLen = len(head)
-						overflowAttempts++
-						continue
-					}
-				}
-			}
-			relayBytes(w, upstream.StatusCode, upstream.Header, responseBody)
-			return
-		}
-
-		var envelope responsesEnvelope
-		decodeErr := jsonkit.Unmarshal(responseBody, &envelope)
-		if decodeErr == nil {
-			var usageResponse map[string]jsonkit.RawMessage
-			if jsonkit.Unmarshal(responseBody, &usageResponse) == nil {
-				s.recordResponsesUsage(usageResponse)
-			}
-		}
-		calls, clientTool := s.responsesACPCalls(envelope.Output, match)
-		if decodeErr != nil {
-			finalBody = responseBody
-			finalStatus = upstream.StatusCode
-			finalHeader = upstream.Header
-			break
-		}
-		if turn.Flat != nil && clientTool && len(calls) > 0 {
-			_, _ = s.applyFlatRound(turn, calls)
-			responseBody = stripResponsesACPCalls(responseBody, match)
-		}
-		if clientTool || len(calls) == 0 || round >= s.maxRounds {
-			finalBody = responseBody
-			finalStatus = upstream.StatusCode
-			finalHeader = upstream.Header
-			break
-		}
-
-		if turn.Flat != nil {
-			progress, roundNotes := s.applyFlatRound(turn, calls)
-			if !progress {
-				failedRounds++
-			} else {
-				failedRounds = 0
-			}
-			if failedRounds >= acpFailureLimit {
-				s.logf("[loop] scope=%s round=%d gave up after %d rounds without an applied call", turn.Scope, round, failedRounds)
-				writeError(w, http.StatusInternalServerError, "compression_loop_failed", acpGiveUpMessage)
-				return
-			}
-			turn.Notes = roundNotes
-			turn = s.refreshPreparedTurn(turn)
-			items, err = s.renderResponsesItems(turn, projection)
-			if err != nil {
-				s.logf("[server] responses rebuild input: %v", err)
-				writeError(w, http.StatusInternalServerError, "api_error", "failed to rebuild response input")
-				return
-			}
-			headLen = len(items)
-			continue
-		}
-
-		results := make([]toolResult, 0, len(calls))
-		for _, call := range calls {
-			text, isError, image := s.executeTurnTool(call, turn)
-			results = append(results, toolResult{id: call.ID, text: text, isError: isError, image: image})
-		}
-		items = append(items, envelope.Output...)
-		for _, result := range results {
-			items = append(items, responsesFunctionCallOutput(result))
-			if result.image != nil {
-				items = append(items, responsesImageCarrier(result.id, result.text, result.image))
-			}
-		}
-	}
-
-	if clientStreams {
-		writeResponsesSSE(w, finalBody)
-	} else {
-		relayBytes(w, finalStatus, finalHeader, finalBody)
-	}
+	s.serveTurnLoop(w, r, lane, rendered)
 }
 
 // recordResponsesUsage feeds one completed response envelope into the stats
