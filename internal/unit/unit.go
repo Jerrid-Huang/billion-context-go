@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -266,7 +267,33 @@ func normalizeText(text string) string {
 func looseText(text string) string {
 	text = normalizeText(text)
 	text = stripToolMarkup(text)
+	text = canonicalImageText(text)
 	return stripWhitespace(text)
+}
+
+// imageHandleRE matches the durable part of a model-facing image handle:
+// "name" (sha256:...). The client renders the same attachment either as an
+// Image line or, when a request exceeds its image budget, as the
+// [image omitted to fit request image limits; ...] wrapper, and it rewrites
+// one into the other between requests. The handle is identity, not content, so
+// the unit identity keeps only the name and digest and drops the framing.
+var imageHandleRE = regexp.MustCompile(`"([^"\n]{1,200})" \((sha256:[0-9a-f]{8,})\)`)
+
+// canonicalImageText collapses the two renderings of an image handle to one
+// stable form. A message whose text is not an image handle is returned as is.
+func canonicalImageText(text string) string {
+	if !strings.HasPrefix(text, "Image \"") && !strings.HasPrefix(text, "[image omitted to fit request image limits; ") {
+		return text
+	}
+	refs := imageHandleRE.FindAllStringSubmatch(text, -1)
+	if len(refs) == 0 {
+		return text
+	}
+	parts := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		parts = append(parts, ref[1]+"@"+ref[2])
+	}
+	return "[image] " + strings.Join(parts, " ")
 }
 
 // asciiSpace is the ASCII half of the whitespace table, so the common case never
