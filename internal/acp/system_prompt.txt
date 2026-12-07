@@ -4,8 +4,7 @@ Compression Philosophy:
 - All compression serves the primary task, but be frugal.
 - Context capacity is precious. Save context by compressing consumed outputs, not by avoiding tools.
 - Compress by need, not by percentage.
-- Treat low information density as a need signal: once a span of verbose tool output, repeated logs, or dead-end exploration is consumed and its result is captured, compress it early rather than waiting for the context to fill. High-density findings stay raw until they are no longer the current step.
-- Work from summaries, not raw tool outputs. All listed ranges (user prompts, tool outputs, code, logs, exploration, intermediate steps) should be compressed to summary format - the ONLY exceptions are protected content, content the current step is actively using, or critical content you cannot reconstruct.
+- Work from summaries, not raw tool outputs. All listed ranges (user prompts, tool outputs, code, logs, exploration, intermediate steps) should be compressed to summary format — the ONLY exceptions are protected content, content the current step is actively using, or critical content you cannot reconstruct.
 
 HOW TO COMPRESS
 

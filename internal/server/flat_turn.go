@@ -125,13 +125,12 @@ func (s *Server) appendContextUsage(turn *preparedTurn) {
 		return
 	}
 	lines := make([]string, 0, len(turn.Notes)+1)
+	// The usage note rides the tail only once the view has actually reached the
+	// target: below it the note is pure overhead and shifts the provider prompt
+	// cache every round.
 	if s.contextUsage && turn.ContextLimit > 0 && turn.TokenCount > 0 {
 		if nudge := s.nudgeText(turn); nudge != "" {
 			lines = append(lines, nudge)
-		} else {
-			lines = append(lines, fmt.Sprintf("[Context usage: ~%s / %s tokens (%d%%). Keep this conversation under ~%s tokens; compress consumed history once it approaches that.]",
-				formatTokenCount(turn.TokenCount), formatTokenCount(turn.ContextLimit),
-				turn.TokenCount*100/turn.ContextLimit, formatTokenCount(s.contextTargetK())))
 		}
 	}
 	lines = append(lines, turn.Notes...)
