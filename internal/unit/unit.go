@@ -280,9 +280,11 @@ func looseText(text string) string {
 var imageHandleRE = regexp.MustCompile(`"([^"\n]{1,200})" \((sha256:[0-9a-f]{8,})\)`)
 
 // canonicalImageText collapses the two renderings of an image handle to one
-// stable form. A message whose text is not an image handle is returned as is.
+// stable form. The handle may sit anywhere in the text: a tool result that
+// echoed an image description carries it mid-text, and the client rewrites it
+// there too. A text without a handle is returned as is.
 func canonicalImageText(text string) string {
-	if !strings.HasPrefix(text, "Image \"") && !strings.HasPrefix(text, "[image omitted to fit request image limits; ") {
+	if !strings.Contains(text, "sha256:") {
 		return text
 	}
 	refs := imageHandleRE.FindAllStringSubmatch(text, -1)
