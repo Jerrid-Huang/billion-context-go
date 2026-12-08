@@ -343,7 +343,7 @@ func noteResponsesImageURL(msg *BiliMessage, url string) {
 		return
 	}
 	if _, base64, ok := parseDataURL(url); ok {
-		wire.AddMediaSeed(msg, base64)
+		wire.AddMediaSeed(msg, wire.MediaSeedOfBase64(base64))
 		return
 	}
 	if wire.IsInlineDataURL(url) {

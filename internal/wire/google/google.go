@@ -1036,7 +1036,7 @@ func noteGooglePartMedia(msg *BiliMessage, part GooglePart) {
 	if part.InlineData != nil {
 		wire.MarkMedia(msg)
 		if part.InlineData.Data != nil {
-			wire.AddMediaSeed(msg, *part.InlineData.Data)
+			wire.AddMediaSeed(msg, wire.MediaSeedOfBase64(*part.InlineData.Data))
 		}
 	}
 	if len(part.raw) > 0 {
@@ -1250,7 +1250,7 @@ func GoogleToCore(body *GoogleRequestBody) GoogleFlat {
 				msg.ImageBase64 = data
 				msg.RawGoogleParts = []jsonkit.RawMessage{marshalPartRaw(part)}
 				wire.MarkMedia(&msg)
-				wire.AddMediaSeed(&msg, data)
+				wire.AddMediaSeed(&msg, wire.MediaSeedOfBase64(data))
 				msg.ID = clusters.next(wire.MessageIdentity(msg))
 				msgs = append(msgs, msg)
 				continue

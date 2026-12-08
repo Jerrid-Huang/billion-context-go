@@ -1189,7 +1189,7 @@ func noteAnthropicImageSource(msg *BiliMessage, source imageSourceFields) {
 	switch source.kind {
 	case "base64":
 		if source.hasData {
-			wire.AddMediaSeed(msg, source.data)
+			wire.AddMediaSeed(msg, wire.MediaSeedOfBase64(source.data))
 			return
 		}
 		wire.MarkMediaUnrecoverable(msg)

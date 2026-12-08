@@ -744,6 +744,7 @@ func OpenAIToCore(body *OpenAIRequestBody) Flat {
 					if parsed {
 						msg.ImageMediaType = mediaType
 						msg.ImageBase64 = base64
+						wire.AddMediaSeed(&msg, wire.MediaSeedOfBase64(base64))
 					}
 					msg.ID = clusters.next(wire.MessageIdentity(msg))
 					msgs = append(msgs, msg)

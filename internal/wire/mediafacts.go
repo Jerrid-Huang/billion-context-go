@@ -1,6 +1,9 @@
 package wire
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"regexp"
 	"strings"
 
@@ -60,6 +63,23 @@ func AddMediaRef(msg *core.CoreMessage, ref string) {
 // AddMediaSeed records one media payload (decoded bytes or a durable reference)
 // for identity hashing. It is protocol-free: wire codecs call it while
 // projecting, and MessageIdentity hashes the resulting sequence.
+// MediaSeedOfBase64 returns the content identity of an inline payload: the
+// sha256 of its decoded bytes. Every lane uses it, so the same image has the
+// same identity whichever agent sends it, and a re-encode changes the seed
+// exactly as the bytes changed. Computing it once at parse time also keeps the
+// unit hash from hashing megabytes of base64 on every request.
+func MediaSeedOfBase64(data string) string {
+	if data == "" {
+		return ""
+	}
+	decoded, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		sum := sha256.Sum256([]byte(data))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	sum := sha256.Sum256(decoded)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
 func AddMediaSeed(msg *core.CoreMessage, seed string) {
 	if msg == nil || seed == "" {
 		return
