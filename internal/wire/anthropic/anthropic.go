@@ -705,7 +705,13 @@ func CoreToAnthropic(messages []BiliMessage, cacheControls map[string]jsonkit.Ra
 		case core.ContentText:
 			if rawUsable(m) {
 				currentBlocks = append(currentBlocks, blockFromRaw(m.RawUnchangedBlock))
-			} else if m.ACPPrefix == "" && len(m.RawAnthropicBlock) > 0 {
+			} else if len(m.RawAnthropicBlock) > 0 && (m.ACPPrefix == "" || m.ImagePart) {
+				// An image block carries the pixels, so the ACP marker rides a
+				// separate text block: folding the marker into the text would
+				// replace the image with the literal "[image]" placeholder.
+				if m.ACPPrefix != "" {
+					currentBlocks = append(currentBlocks, AnthropicBlock{Type: "text", TextBlock: &AnthropicTextBlock{Type: "text", Prefix: m.ACPPrefix}})
+				}
 				currentBlocks = append(currentBlocks, blockFromRaw(m.RawAnthropicBlock))
 			} else {
 				currentBlocks = append(currentBlocks, AnthropicBlock{Type: "text", TextBlock: &AnthropicTextBlock{
@@ -736,7 +742,10 @@ func CoreToAnthropic(messages []BiliMessage, cacheControls map[string]jsonkit.Ra
 				currentBlocks = append(currentBlocks, blockFromRaw(m.RawUnchangedBlock))
 				continue
 			}
-			if m.ACPPrefix == "" && len(m.RawAnthropicBlock) > 0 {
+			if len(m.RawAnthropicBlock) > 0 && (m.ACPPrefix == "" || m.ImagePart) {
+				if m.ACPPrefix != "" {
+					currentBlocks = append(currentBlocks, AnthropicBlock{Type: "text", TextBlock: &AnthropicTextBlock{Type: "text", Prefix: m.ACPPrefix}})
+				}
 				currentBlocks = append(currentBlocks, blockFromRaw(m.RawAnthropicBlock))
 				continue
 			}
