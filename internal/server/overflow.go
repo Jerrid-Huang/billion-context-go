@@ -62,6 +62,7 @@ var openAIOverflowInstruction = strings.Join([]string{
 	"- A legal range is a contiguous run of that visible list: if the list skips a ref number, that gap is already compressed. Split the fold into separate blocks around the gap instead of spanning it.",
 	"- Both ends of a range must be refs from that visible list.",
 	"- Keep tool calls and their results together in one range.",
+	"- If a folded range contains an image, record that in its summary on one line, e.g. [image: png 400x300]. The pixels are restored by decompressing the folded span; the summary is the only remaining record that the image existed, so never drop it silently.",
 	"- Each summary must be self-contained and preserve decisions, numbers, file paths, errors, and constraints.",
 	"- You may return blocks, one NEXT line, both, or NONE. A NEXT-only answer is valid and is not a failure.",
 	"- NEXT must be a visible never-compressed original message ref later than the first message of this window. It must not point at a summary, the current window start, a message you folded, or the protected recent tail.",
