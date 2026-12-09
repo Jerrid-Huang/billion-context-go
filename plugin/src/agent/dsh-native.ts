@@ -39,6 +39,7 @@ import {
 } from "../core.js";
 import type { GoProxyManifest, GoProxyTool } from "../protocol.js";
 import { installFetchRewrite } from "../fetch-rewrite.js";
+import { installImageOffloadSwitch } from "./image-offload-switch.js";
 
 export const name = "bili-go-native";
 export const inject = ["tools", "agents"];
@@ -295,6 +296,11 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
       }
     }
   };
+
+  // Operator switch: who handles dsh's client-side IMAGE_OFFLOAD_REQUIRED
+  // (see image-offload-switch.ts). Registered before the manifest fetch so an
+  // interception applies even while the proxy is down.
+  installImageOffloadSwitch(ctx as unknown as Parameters<typeof installImageOffloadSwitch>[0]);
 
   // First attempt runs before apply() resolves so a host that is already up
   // has its tools at boot; failures fall back to the 10s background retry.

@@ -6,6 +6,29 @@ manifest serves, forwards native tool calls to `POST /__bili/plugin/tool`,
 and stamps the plugin identity headers on model requests. The package is
 **attach-only** - it never spawns, restarts, rotates or stops a proxy.
 
+## Image offload switch
+
+dsh refuses a request locally with `IMAGE_OFFLOAD_REQUIRED` when the retained
+image occurrences exceed its image budget, and the stock
+`dsh-compaction-image-offload` plugin answers it by appending one
+`image/offload` decision (the oldest occurrences become placeholders) and
+retrying. That rewrite changes the conversation's shape, so the proxy's fold
+ledger has to repair around it.
+
+`BILI_IMAGE_OFFLOAD` decides whether this plugin takes part:
+
+- unset / `delegate` (default): register nothing; stock behaviour.
+- `observe`: log the event (`session`, requested count) and delegate.
+- `own`: take over the event and offload exactly the occurrences the failure
+  asked for.
+- `eager`: take over and offload every retained image of that request in one
+  decision, so one rewrite covers the whole catch-up instead of one per retry.
+
+A listener only runs before the stock one when this plugin is mounted first in
+the profile's plugin order; when the stock plugin answers without calling
+`next()`, the switch is inert and its `[bili-go-native] image offload ...`
+line never appears.
+
 ## Modes
 
 The proxy runs in one of two modes (`mode` in the proxy config or
