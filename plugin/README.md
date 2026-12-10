@@ -28,6 +28,15 @@ upload and the proxy pays the parse; no image is dropped and the fold ledger
 does not have to repair around an offload rewrite. The settings update is
 persistent by design: it writes the profile patch the settings form would write.
 
+## Settings switch
+
+The plugin entry (`bili-go-native`) declares one settings field,
+`imageBudgetSkip` (default on). Turn it off in the harness's plugin settings to
+stop `image-budget-skip.ts` from raising the client-side image limits on boot;
+the switch is validated by cordis through the schema's Standard-Schema contract
+and rendered from its `toJSON()` tree, so it appears in the settings page next
+to the other plugin options.
+
 ## Image offload switch
 
 dsh refuses a request locally with `IMAGE_OFFLOAD_REQUIRED` when the retained
