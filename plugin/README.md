@@ -6,6 +6,28 @@ manifest serves, forwards native tool calls to `POST /__bili/plugin/tool`,
 and stamps the plugin identity headers on model requests. The package is
 **attach-only** - it never spawns, restarts, rotates or stops a proxy.
 
+## Image budget skip
+
+dsh refuses a request before it reaches any HTTP client when the retained image
+occurrences exceed `maxRequestImages` or their base64 payload exceeds
+`maxRequestImageBytes` (`IMAGE_OFFLOAD_REQUIRED`). Both are volatile fields of
+the `llm-pi-ai` settings profile, so this plugin raises them through the
+settings service at boot: the running adapter picks the new bounds up without a
+restart and the profile patch records them.
+
+- `BILI_IMAGE_BUDGET=skip` (default) raises every provider route whose bounds
+  are below the target. A route an operator already widened is left alone, and
+  a route that is already wide enough produces no write at all.
+- `BILI_IMAGE_BUDGET=off` registers nothing; dsh keeps its stock check.
+- `BILI_MAX_REQUEST_IMAGES` (default `10000000`) and
+  `BILI_MAX_REQUEST_IMAGE_BYTES` (default `2000000000`) set the target.
+
+With the check skipped the images stay in the request and the Go proxy
+downsamples them outbound before the provider sees them. The client pays the
+upload and the proxy pays the parse; no image is dropped and the fold ledger
+does not have to repair around an offload rewrite. The settings update is
+persistent by design: it writes the profile patch the settings form would write.
+
 ## Image offload switch
 
 dsh refuses a request locally with `IMAGE_OFFLOAD_REQUIRED` when the retained

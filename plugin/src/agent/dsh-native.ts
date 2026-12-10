@@ -39,6 +39,7 @@ import {
 } from "../core.js";
 import type { GoProxyManifest, GoProxyTool } from "../protocol.js";
 import { installFetchRewrite } from "../fetch-rewrite.js";
+import { installImageBudgetSkip } from "./image-budget-skip.js";
 import { installImageOffloadSwitch } from "./image-offload-switch.js";
 
 export const name = "bili-go-native";
@@ -301,6 +302,13 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
   // (see image-offload-switch.ts). Registered before the manifest fetch so an
   // interception applies even while the proxy is down.
   installImageOffloadSwitch(ctx as unknown as Parameters<typeof installImageOffloadSwitch>[0]);
+
+  // The cheaper alternative to intercepting the offload: raise the client-side
+  // image budget so the size check that raises IMAGE_OFFLOAD_REQUIRED never
+  // fires (see image-budget-skip.ts). It writes the volatile limits of the
+  // llm-pi-ai routes through the settings service, so the running adapter picks
+  // them up without a restart.
+  installImageBudgetSkip(ctx as unknown as Parameters<typeof installImageBudgetSkip>[0]);
 
   // First attempt runs before apply() resolves so a host that is already up
   // has its tools at boot; failures fall back to the 10s background retry.
