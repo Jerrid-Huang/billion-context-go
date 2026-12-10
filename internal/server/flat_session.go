@@ -83,6 +83,26 @@ func flatBlockCoversUnit(entry flatViewBlock, unit int) bool {
 	return false
 }
 
+// coversLastUser reports that the element span [first, last] would commit the
+// newest real user message into a block. That message is the current turn's
+// input: the proxy never compresses it, in the model-driven path and in the
+// emergency fold alike.
+func (v flatView) coversLastUser(first, last int) bool {
+	if v.LastUserUnit < 0 || v.LastUserUnit >= v.Units.Len() {
+		return false
+	}
+	for _, at := range v.Units.Messages(v.LastUserUnit) {
+		if at < 0 || at >= len(v.ElementAt) {
+			continue
+		}
+		element := v.ElementAt[at]
+		if element >= 0 && first <= element && element <= last {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *flatSession) renderLocked() error {
 	if s.store == nil {
 		return fmt.Errorf("flat session: no ledger store")
@@ -179,6 +199,9 @@ func (s *flatSession) Compress(ctx context.Context, startRef, endRef, summaryTex
 	}
 	if last < first {
 		return 0, flatledger.Block{}, fmt.Errorf("range %s\u2013%s ends before it starts", startRef, endRef)
+	}
+	if s.view.coversLastUser(first, last) {
+		return 0, flatledger.Block{}, fmt.Errorf("range %s\u2013%s includes the newest user message; the proxy never compresses it", startRef, endRef)
 	}
 	block, err := flatCompressBlock(s.view, first, last, summaryText)
 	if err != nil {
@@ -290,6 +313,10 @@ func (s *flatSession) ApplyOps(ctx context.Context, ops []flatOp) []flatOpResult
 		}
 		if lastElement < firstElement {
 			results[i].Err = fmt.Errorf("range %s\u2013%s ends before it starts", startRef, endRef)
+			continue
+		}
+		if view.coversLastUser(firstElement, lastElement) {
+			results[i].Err = fmt.Errorf("range %s\u2013%s includes the newest user message; the proxy never compresses it", startRef, endRef)
 			continue
 		}
 		block, err := flatCompressBlock(view, firstElement, lastElement, op.Summary)
