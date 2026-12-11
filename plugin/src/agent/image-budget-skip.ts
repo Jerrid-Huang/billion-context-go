@@ -1,20 +1,20 @@
-// Operator switch: raise dsh-llm-pi-ai's image budget so the client-side size
-// check never fires. The check lives in dsh-llm-pi-ai (toPiContextWithImages):
-// a request whose retained image occurrences exceed maxRequestImages, or whose
-// base64 payload exceeds maxRequestImageBytes, is rejected with
-// IMAGE_OFFLOAD_REQUIRED and the stock plugin rewrites the request to fit.
-// Every field of that profile is volatile in its settings schema, so raising
-// the two bounds through the settings service applies to the running adapter
-// immediately and persists in the profile patch. Without the check the images
-// stay in the request; the Go proxy downsamples them outbound before the
-// provider sees them.
+// DSH enforces its request image budget before any HTTP request exists:
+// dsh-llm-pi-ai throws IMAGE_OFFLOAD_REQUIRED when the retained image
+// occurrences exceed maxRequestImages, or their base64 payload exceeds
+// maxRequestImageBytes. The stock dsh-compaction-image-offload plugin then
+// marks the oldest occurrences offloaded and retries; the model projection
+// replaces them with placeholder text, which changes the wire message and
+// makes the proxy unfold any block that covered it.
 //
-// BILI_IMAGE_BUDGET=skip (default) raises the bounds; off leaves dsh alone.
-// BILI_MAX_REQUEST_IMAGES / BILI_MAX_REQUEST_IMAGE_BYTES override the target.
+// This module always raises both bounds on every llm-pi-ai provider route, so
+// the check never fires and the fold ledger sees a stable conversation. Both
+// fields are volatile in the settings schema: the running adapter picks the
+// new bounds up immediately, and the profile patch records them. There is
+// deliberately no switch or environment variable that lowers them again.
 
 const SETTINGS_NS = "llm-pi-ai";
-const DEFAULT_MAX_IMAGES = 10_000_000;
-const DEFAULT_MAX_BYTES = 2_000_000_000;
+const MAX_IMAGES = 10_000_000;
+const MAX_BYTES = 2_000_000_000;
 const RETRY_DELAY_MS = 2_000;
 const RETRY_ATTEMPTS = 15;
 
@@ -36,11 +36,6 @@ interface BudgetContext {
 
 type Level = "info" | "warn" | "debug";
 
-const positive = (raw: string | undefined, fallback: number): number => {
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
-};
-
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 function makeLog(ctx: BudgetContext): (level: Level, message: string) => void {
@@ -61,17 +56,15 @@ const asNumber = (value: unknown): number | undefined =>
 
 // raiseBudgets waits for the llm-pi-ai settings entry to become describable
 // (the profile loads its plugins in order), then raises every route whose
-// bounds are below the target. Only higher values are written: a route an
-// operator already widened is left untouched.
+// bounds are below the fixed target. Only higher values are written: a route
+// an operator already widened is left untouched.
 async function raiseBudgets(
   settings: SettingsLike,
-  targetImages: number,
-  targetBytes: number,
   log: (level: Level, message: string) => void,
   attemptsLeft: number
 ): Promise<void> {
   if (typeof settings.describe !== "function" || typeof settings.update !== "function") {
-    log("debug", "[bili-go-native] image budget: the settings service is unavailable on this dsh build");
+    log("warn", "[bili-go-native] image budget: the settings service is unavailable; dsh keeps its stock image check");
     return;
   }
   let forms: SettingsEntry[];
@@ -80,7 +73,7 @@ async function raiseBudgets(
   } catch (error) {
     if (attemptsLeft > 0) {
       await delay(RETRY_DELAY_MS);
-      return raiseBudgets(settings, targetImages, targetBytes, log, attemptsLeft - 1);
+      return raiseBudgets(settings, log, attemptsLeft - 1);
     }
     log("warn", "[bili-go-native] image budget: cannot read the settings forms: " + String(error));
     return;
@@ -89,9 +82,9 @@ async function raiseBudgets(
   if (entry === undefined) {
     if (attemptsLeft > 0) {
       await delay(RETRY_DELAY_MS);
-      return raiseBudgets(settings, targetImages, targetBytes, log, attemptsLeft - 1);
+      return raiseBudgets(settings, log, attemptsLeft - 1);
     }
-    log("warn", "[bili-go-native] image budget: no " + SETTINGS_NS + " settings entry; the dsh image size check stays in force");
+    log("warn", "[bili-go-native] image budget: no " + SETTINGS_NS + " settings entry; dsh keeps its stock image check");
     return;
   }
   const providers = (entry.value as { providers?: Record<string, unknown> } | undefined)?.providers;
@@ -104,8 +97,8 @@ async function raiseBudgets(
     const profile = (raw ?? {}) as Record<string, unknown>;
     const images = asNumber(profile.maxRequestImages);
     const bytes = asNumber(profile.maxRequestImageBytes);
-    const wantImages = images !== undefined && images >= targetImages ? images : targetImages;
-    const wantBytes = bytes !== undefined && bytes >= targetBytes ? bytes : targetBytes;
+    const wantImages = images !== undefined && images >= MAX_IMAGES ? images : MAX_IMAGES;
+    const wantBytes = bytes !== undefined && bytes >= MAX_BYTES ? bytes : MAX_BYTES;
     if (wantImages === images && wantBytes === bytes) continue;
     patch[route] = { maxRequestImages: wantImages, maxRequestImageBytes: wantBytes };
     log("info", "[bili-go-native] image budget: " + route + " maxRequestImages " + (images ?? "default") + " -> " + wantImages + ", maxRequestImageBytes " + (bytes ?? "default") + " -> " + wantBytes);
@@ -122,17 +115,13 @@ async function raiseBudgets(
   }
 }
 
-// installImageBudgetSkip raises the dsh image budget when the operator did not
-// turn the skip off. It never throws: a host without the settings service just
-// logs and keeps the stock dsh behaviour.
+// installImageBudgetSkip always raises the dsh image budget. It never throws:
+// a host without the settings service logs a warning and keeps the stock dsh
+// behaviour, which is the only case where offload can still happen.
 export function installImageBudgetSkip(ctx: BudgetContext): void {
-  const mode = (process.env.BILI_IMAGE_BUDGET ?? "skip").trim().toLowerCase();
-  if (mode === "off" || mode === "delegate" || mode === "0" || mode === "false") return;
-  const targetImages = positive(process.env.BILI_MAX_REQUEST_IMAGES, DEFAULT_MAX_IMAGES);
-  const targetBytes = positive(process.env.BILI_MAX_REQUEST_IMAGE_BYTES, DEFAULT_MAX_BYTES);
   const log = makeLog(ctx);
   const run = (settings: SettingsLike): void => {
-    void raiseBudgets(settings, targetImages, targetBytes, log, RETRY_ATTEMPTS).catch((error: unknown) => {
+    void raiseBudgets(settings, log, RETRY_ATTEMPTS).catch((error: unknown) => {
       log("warn", "[bili-go-native] image budget: " + String(error));
     });
   };
@@ -149,6 +138,6 @@ export function installImageBudgetSkip(ctx: BudgetContext): void {
   try {
     if (ctx.settings !== undefined) run(ctx.settings);
   } catch {
-    log("debug", "[bili-go-native] image budget: no settings service; skipping");
+    log("warn", "[bili-go-native] image budget: no settings service; dsh keeps its stock image check");
   }
 }

@@ -40,56 +40,9 @@ import {
 import type { GoProxyManifest, GoProxyTool } from "../protocol.js";
 import { installFetchRewrite } from "../fetch-rewrite.js";
 import { installImageBudgetSkip } from "./image-budget-skip.js";
-import { installImageOffloadSwitch } from "./image-offload-switch.js";
 
 export const name = "bili-go-native";
 export const inject = ["tools", "agents"];
-
-/**
- * Settings schema for this plugin entry.
- *
- * schemastery is not resolvable from the plugin package (it ships inside the
- * host install), so the schema is the small Standard-Schema surface the host
- * actually consumes: cordis validates the entry config through
- * `Config["~standard"].validate`, and dsh-settings renders the form from
- * `toJSON()` plus the `meta.volatile` flags. Keeping those two contracts is
- * enough for the settings page; nothing here re-implements schemastery.
- */
-const imageBudgetSkipField = {
-  type: "boolean",
-  meta: { default: true, volatile: true },
-  default: true
-};
-
-export const Config = {
-  type: "object",
-  meta: { default: {} },
-  dict: { imageBudgetSkip: imageBudgetSkipField },
-  toJSON(): unknown {
-    return {
-      uid: 3,
-      refs: {
-        2: { type: "boolean", meta: { default: true, volatile: true } },
-        3: { type: "object", meta: { default: {} }, dict: { imageBudgetSkip: 2 } }
-      },
-      type: "object",
-      meta: { default: {} },
-      dict: { imageBudgetSkip: 2 }
-    };
-  },
-  "~standard": {
-    version: 1,
-    vendor: "bili-go-native",
-    validate(value: unknown) {
-      const input = (value ?? {}) as Record<string, unknown>;
-      const raw = input.imageBudgetSkip;
-      return { value: { imageBudgetSkip: raw === undefined ? true : Boolean(raw) } };
-    }
-  }
-};
-
-/** The entry config this plugin reads; every field is optional at runtime. */
-export type BiliGoConfig = { imageBudgetSkip?: boolean };
 
 /** Fixed retry wall for the initial manifest fetch (attach-only: the proxy
  *  may simply not be started yet). */
@@ -278,7 +231,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
  * plugin context. Otherwise apply() RETURNS the disposer \u2014 the host (or test)
  * must call it to restore `globalThis.fetch` and stop the retry loop.
  */
-export async function apply(ctx: DshPluginContext, config?: BiliGoConfig): Promise<DshPluginCleanup | void> {
+export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | void> {
   const origin = resolveProxyOrigin();
   const abort = new AbortController();
   let active = true;
@@ -344,19 +297,12 @@ export async function apply(ctx: DshPluginContext, config?: BiliGoConfig): Promi
     }
   };
 
-  // Operator switch: who handles dsh's client-side IMAGE_OFFLOAD_REQUIRED
-  // (see image-offload-switch.ts). Registered before the manifest fetch so an
-  // interception applies even while the proxy is down.
-  installImageOffloadSwitch(ctx as unknown as Parameters<typeof installImageOffloadSwitch>[0]);
-
-  // The cheaper alternative to intercepting the offload: raise the client-side
-  // image budget so the size check that raises IMAGE_OFFLOAD_REQUIRED never
-  // fires (see image-budget-skip.ts). It writes the volatile limits of the
-  // llm-pi-ai routes through the settings service, so the running adapter picks
-  // them up without a restart.
-  if (config?.imageBudgetSkip !== false) {
-    installImageBudgetSkip(ctx as unknown as Parameters<typeof installImageBudgetSkip>[0]);
-  }
+  // Always raise the client-side image budget before the first model call.
+  // dsh's stock offload plugin replaces an over-budget image with placeholder
+  // text and marks it offloaded; that rewrite changes the wire message and the
+  // fold ledger cannot match it again. A wide budget keeps the check from
+  // firing at all, so there is deliberately no switch to turn this off.
+  installImageBudgetSkip(ctx as unknown as Parameters<typeof installImageBudgetSkip>[0]);
 
   // First attempt runs before apply() resolves so a host that is already up
   // has its tools at boot; failures fall back to the 10s background retry.

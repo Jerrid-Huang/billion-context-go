@@ -8,57 +8,31 @@ and stamps the plugin identity headers on model requests. The package is
 
 ## Image budget skip
 
-dsh refuses a request before it reaches any HTTP client when the retained image
+dsh rejects a request before it reaches any HTTP client when the retained image
 occurrences exceed `maxRequestImages` or their base64 payload exceeds
-`maxRequestImageBytes` (`IMAGE_OFFLOAD_REQUIRED`). Both are volatile fields of
-the `llm-pi-ai` settings profile, so this plugin raises them through the
-settings service at boot: the running adapter picks the new bounds up without a
-restart and the profile patch records them.
+`maxRequestImageBytes` (`IMAGE_OFFLOAD_REQUIRED`). The stock
+`dsh-compaction-image-offload` plugin answers that failure by marking the oldest
+images offloaded and retrying; the projection then sends placeholder text
+instead of the image, which changes the conversation shape and breaks the
+proxy's fold ledger.
 
-- `BILI_IMAGE_BUDGET=skip` (default) raises every provider route whose bounds
-  are below the target. A route an operator already widened is left alone, and
-  a route that is already wide enough produces no write at all.
-- `BILI_IMAGE_BUDGET=off` registers nothing; dsh keeps its stock check.
-- `BILI_MAX_REQUEST_IMAGES` (default `10000000`) and
-  `BILI_MAX_REQUEST_IMAGE_BYTES` (default `2000000000`) set the target.
+This plugin therefore always raises both bounds on every `llm-pi-ai` provider
+route at boot:
 
-With the check skipped the images stay in the request and the Go proxy
-downsamples them outbound before the provider sees them. The client pays the
-upload and the proxy pays the parse; no image is dropped and the fold ledger
-does not have to repair around an offload rewrite. The settings update is
-persistent by design: it writes the profile patch the settings form would write.
+- `maxRequestImages`: `10000000`
+- `maxRequestImageBytes`: `2000000000`
 
-## Settings switch
+Both are volatile fields of the `llm-pi-ai` settings profile, so the running
+adapter picks the new bounds up without a restart and the profile patch records
+them. There is deliberately no plugin setting and no environment variable that
+turns the raise off: the images stay in the request, the Go proxy downsamples
+them outbound before the provider sees them, and the fold ledger never has to
+repair around an offload rewrite. If the host has no settings service the
+plugin logs a warning and dsh keeps its stock check.
 
-The plugin entry (`bili-go-native`) declares one settings field,
-`imageBudgetSkip` (default on). Turn it off in the harness's plugin settings to
-stop `image-budget-skip.ts` from raising the client-side image limits on boot;
-the switch is validated by cordis through the schema's Standard-Schema contract
-and rendered from its `toJSON()` tree, so it appears in the settings page next
-to the other plugin options.
-
-## Image offload switch
-
-dsh refuses a request locally with `IMAGE_OFFLOAD_REQUIRED` when the retained
-image occurrences exceed its image budget, and the stock
-`dsh-compaction-image-offload` plugin answers it by appending one
-`image/offload` decision (the oldest occurrences become placeholders) and
-retrying. That rewrite changes the conversation's shape, so the proxy's fold
-ledger has to repair around it.
-
-`BILI_IMAGE_OFFLOAD` decides whether this plugin takes part:
-
-- unset / `delegate` (default): register nothing; stock behaviour.
-- `observe`: log the event (`session`, requested count) and delegate.
-- `own`: take over the event and offload exactly the occurrences the failure
-  asked for.
-- `eager`: take over and offload every retained image of that request in one
-  decision, so one rewrite covers the whole catch-up instead of one per retry.
-
-A listener only runs before the stock one when this plugin is mounted first in
-the profile's plugin order; when the stock plugin answers without calling
-`next()`, the switch is inert and its `[bili-go-native] image offload ...`
-line never appears.
+The only supported way to restore dsh's stock budget is to remove the
+`maxRequestImages` / `maxRequestImageBytes` entries from the profile patch; the
+plugin will raise them again on the next boot.
 
 ## Modes
 
