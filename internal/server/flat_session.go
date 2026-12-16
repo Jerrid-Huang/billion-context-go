@@ -92,10 +92,10 @@ func (v flatView) coversLastUser(first, last int) bool {
 		return false
 	}
 	for _, at := range v.Units.Messages(v.LastUserUnit) {
-		if at < 0 || at >= len(v.ElementAt) {
+		if at < 0 || at >= len(v.SourceElementAt) {
 			continue
 		}
-		element := v.ElementAt[at]
+		element := v.SourceElementAt[at]
 		if element >= 0 && first <= element && element <= last {
 			return true
 		}

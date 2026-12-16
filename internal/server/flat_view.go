@@ -67,6 +67,10 @@ type flatView struct {
 	// ElementAt is parallel to Messages: the Elements index of the element the
 	// message belongs to (a summary message owns its own element).
 	ElementAt []int
+	// SourceElementAt is parallel to Clean: the Elements index of the element
+	// each source message renders into. Use this for source-index lookups;
+	// ElementAt is indexed by rendered message position, not source position.
+	SourceElementAt []int
 	// RefAt[i] is the view position of the i-th visible unit (mNNNNN).
 	RefAt []int
 	// Rescued counts the units this render matched only in loose space: the
@@ -323,6 +327,7 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 			return flatView{}, fmt.Errorf("flat view: source message %d belongs to no element", at)
 		}
 	}
+	view.SourceElementAt = elementOf
 	tagFlatView(view.Messages, view.UnitOf)
 	return view, nil
 }
