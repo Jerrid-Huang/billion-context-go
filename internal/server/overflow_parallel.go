@@ -1,7 +1,6 @@
 package server
 
 import (
-	"billioncontext/internal/jsonkit"
 	"context"
 	"fmt"
 	"net/http"
@@ -16,10 +15,6 @@ const (
 	// overflowParallelProbes bounds how many chunk probes are in flight. The
 	// upstream is shared with live traffic, so this stays small on purpose.
 	overflowParallelProbes = 4
-	// overflowParallelMinWindow is the smallest successful probe we are willing
-	// to reuse as a chunk size; below this the bookkeeping costs more than the
-	// parallelism saves.
-	overflowParallelMinWindow = 32
 	// overflowParallelProbeTimeout caps one chunk probe. Without it a stalled
 	// upstream call blocks the whole batch, because the batch is applied at once.
 	overflowParallelProbeTimeout = 3 * time.Minute
@@ -33,9 +28,10 @@ type overflowWindow struct {
 }
 
 type overflowWindowAnswer struct {
-	window overflowWindow
-	calls  core.CompressCall
-	err    error
+	window  overflowWindow
+	calls   core.CompressCall
+	nextErr error
+	err     error
 }
 
 // probeOverflowWindows runs one probe per window with a bounded worker pool and
@@ -61,6 +57,62 @@ func (s *Server) probeOverflowWindows(windows []overflowWindow, probe func(overf
 	return answers
 }
 
+// probeOverflowFoldWindows runs every chunk of one adaptive batch concurrently.
+// The requests are real compression requests: each carries its own visible
+// window and asks the model to fold whatever it can see, so no separate
+// calibration probe is needed. The caller adapts the shared character budget
+// from the whole batch result.
+func (s *Server) probeOverflowFoldWindows(r *http.Request, turn *preparedTurn, lane foldLane, windows []overflowWindow, budget int, feedback string) []overflowWindowAnswer {
+	return s.probeOverflowWindows(windows, func(w overflowWindow) overflowWindowAnswer {
+		ctx, cancel := context.WithTimeout(r.Context(), overflowParallelProbeTimeout)
+		defer cancel()
+		probeReq := r.WithContext(ctx)
+		count, body, err := lane.window(turn, w.start, w.count, budget, feedback)
+		if err != nil {
+			return overflowWindowAnswer{window: w, err: err}
+		}
+		if count <= w.start || len(body) == 0 {
+			return overflowWindowAnswer{window: w, err: errProbeBudgetTooSmall}
+		}
+		w.count = count
+		w.refs = overflowVisibleRefs(turn.Messages, turn.Compressible, w.start, count)
+		status, respBody, err := lane.post(probeReq, body)
+		if err != nil {
+			return overflowWindowAnswer{window: w, err: fmt.Errorf("probe transport: %w", err)}
+		}
+		if status < 200 || status >= 300 {
+			if isContextOverflow(status, respBody) {
+				return overflowWindowAnswer{window: w, err: fmt.Errorf("probe context overflow: status %d", status)}
+			}
+			if terminalProbeStatus(status, respBody) {
+				return overflowWindowAnswer{window: w, err: fmt.Errorf("%w: probe status %d: %s", errProbeTerminal, status, truncateForLog(string(respBody), 300))}
+			}
+			return overflowWindowAnswer{window: w, err: fmt.Errorf("probe status %d: %s", status, truncateForLog(string(respBody), 300))}
+		}
+		text, err := lane.answer(respBody)
+		if err != nil {
+			return overflowWindowAnswer{window: w, err: fmt.Errorf("decode probe: %w", err)}
+		}
+		answer, err := parseOverflowAnswer(text)
+		if err != nil {
+			return overflowWindowAnswer{window: w, err: err}
+		}
+		return overflowWindowAnswer{window: w, calls: answer.Calls, nextErr: answer.NextErr}
+	})
+}
+
+// overflowChunkBudget converts the probe body character budget into the
+// message-window budget used to split a batch. It keeps room for the system
+// prompt, the compression instruction and JSON scaffolding.
+func overflowChunkBudget(charLimit int) int {
+	budget := charLimit - 8192
+	budget = budget * 4 / 5
+	if budget < 4096 {
+		budget = 4096
+	}
+	return budget
+}
+
 // applyOverflowWindowBatch commits every accepted range from a set of parallel
 // probe answers against ONE view snapshot. The refs in a window refer to the
 // view the probe was built from, so the batch must not re-render between
@@ -78,13 +130,22 @@ func (s *Server) applyOverflowWindowBatch(ctx context.Context, turn *preparedTur
 			}
 			continue
 		}
+		if answer.nextErr != nil && firstErr == nil {
+			firstErr = answer.nextErr
+		}
 		for _, spec := range answer.calls.Ranges {
 			startRef := strings.TrimSpace(spec.StartRef)
 			endRef := strings.TrimSpace(spec.EndRef)
 			if startRef == "" || !answer.window.refs[startRef] {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("range %s is not visible in this window", startRef)
+				}
 				continue
 			}
 			if endRef != "" && !answer.window.refs[endRef] {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("range end %s is not visible in this window", endRef)
+				}
 				continue
 			}
 			ranges = append(ranges, flatRange{StartRef: startRef, EndRef: endRef, Summary: spec.Summary})
@@ -100,86 +161,6 @@ func (s *Server) applyOverflowWindowBatch(ctx context.Context, turn *preparedTur
 		}
 	}
 	return applied, firstErr
-}
-
-// parallelOpenAIOverflowRemainder splits the still-compressible prefix into
-// chunks that each fit the character budget that just worked, probes them
-// concurrently and commits every accepted range in one batch. It is the
-// wall-clock accelerator for very large transcripts: one successful probe
-// establishes a safe size, the rest of the history is folded in parallel
-// instead of one window at a time.
-func (s *Server) parallelOpenAIOverflowRemainder(r *http.Request, turn *preparedTurn, rawBody map[string]jsonkit.RawMessage, systemText string, window, charLimit int) (int, error) {
-	if turn == nil || turn.Flat == nil || window < overflowParallelMinWindow {
-		return 0, nil
-	}
-	if charLimit <= 0 {
-		charLimit = 1 << 20
-	}
-	end := turn.ProtectedAt
-	if end > len(turn.Messages) {
-		end = len(turn.Messages)
-	}
-	start := 0
-	for start < end && !compressibleAt(turn.Compressible, start) {
-		start++
-	}
-	if start >= end || end-start <= 2*window {
-		return 0, nil
-	}
-	// Leave room for the system prompt, the instruction and JSON scaffolding;
-	// the estimate is conservative so a chunk never becomes a second overflow.
-	budget := charLimit - 8192
-	budget = budget * 4 / 5
-	if budget < 4096 {
-		budget = 4096
-	}
-	// No window cap: every chunk of the compressible prefix joins one batch, so a
-	// very large transcript folds in a single parallel pass.
-	windows := splitOverflowWindows(turn.Messages, turn.Compressible, start, end, budget, 0)
-	if len(windows) < 2 {
-		return 0, nil
-	}
-	s.logf("[overflow] parallel scope=%s windows=%d char_budget=%d char_limit=%d", turn.Scope, len(windows), budget, charLimit)
-	answers := s.probeOverflowWindows(windows, func(w overflowWindow) overflowWindowAnswer {
-		ctx, cancel := context.WithTimeout(r.Context(), overflowParallelProbeTimeout)
-		defer cancel()
-		probeReq := r.WithContext(ctx)
-		body, err := s.buildOpenAIProbe(rawBody, turn, w.start, w.count, systemText, "")
-		if err != nil {
-			return overflowWindowAnswer{window: w, err: err}
-		}
-		if len(body) > charLimit {
-			// The estimate under-counted (escaping, images). Trim this chunk and let
-			// the next batch re-split the uncovered tail.
-			count, trimmed, trimErr := s.longestOpenAIProbe(rawBody, turn, w.start, w.count, systemText, charLimit, "")
-			if trimErr != nil || count <= w.start || len(trimmed) == 0 {
-				return overflowWindowAnswer{window: w, err: fmt.Errorf("chunk %d..%d exceeds %d chars", w.start, w.count, charLimit)}
-			}
-			body = trimmed
-			w = overflowWindow{start: w.start, count: count, refs: overflowVisibleRefs(turn.Messages, turn.Compressible, w.start, count)}
-		}
-		status, respBody, err := s.postProbe(probeReq, body, wirePath(r, openAIChatPath))
-		if err != nil {
-			return overflowWindowAnswer{window: w, err: err}
-		}
-		if status < 200 || status >= 300 {
-			return overflowWindowAnswer{window: w, err: fmt.Errorf("probe status %d", status)}
-		}
-		text, err := openAIProbeText(respBody)
-		if err != nil {
-			return overflowWindowAnswer{window: w, err: err}
-		}
-		answer, err := parseOverflowAnswer(text)
-		if err != nil {
-			return overflowWindowAnswer{window: w, err: err}
-		}
-		return overflowWindowAnswer{window: w, calls: core.CompressCall{Ranges: answer.Calls.Ranges}}
-	})
-	applied, err := s.applyOverflowWindowBatch(r.Context(), turn, answers)
-	if applied > 0 {
-		*turn = *s.refreshPreparedTurn(turn)
-	}
-	return applied, err
 }
 
 // overflowMessageChars estimates one message's encoded size. The JSON encoder

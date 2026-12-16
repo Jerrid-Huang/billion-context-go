@@ -106,6 +106,11 @@ func isContextOverflow(status int, body []byte) bool {
 // re-probing on every client retry.
 var errProbeTerminal = errors.New("upstream rejected the compression probe")
 
+// errProbeBudgetTooSmall means the current character budget cannot fit even one
+// compression unit in a window. It is not an upstream failure: the adaptive
+// loop grows the window instead of backing off.
+var errProbeBudgetTooSmall = errors.New("overflow: probe budget leaves no usable prefix")
+
 // terminalProbeStatus reports a probe status no retry can fix. Context
 // overflow is checked first by the caller: that one shrinks the budget.
 func terminalProbeStatus(status int, body []byte) bool {
