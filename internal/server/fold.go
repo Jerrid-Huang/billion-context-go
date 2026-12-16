@@ -79,7 +79,8 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 		batches++
 		s.logf("[overflow] batch scope=%s n=%d windows=%d window=%d..%d l=%d char_budget=%d lane=%s", turn.Scope, batches, len(windows), start, maxCount, l, budget, lane.name)
 		answers := s.probeOverflowFoldWindows(r, turn, lane, windows, l, feedback)
-		batchFailed := false
+		ordinaryFailed := false
+		contextOverflow := false
 		budgetTooSmall := false
 		terminalErr := error(nil)
 		var failureErr error
@@ -91,7 +92,12 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 				budgetTooSmall = true
 				continue
 			}
-			batchFailed = true
+			if errors.Is(answer.err, errProbeContextOverflow) {
+				contextOverflow = true
+				s.logf("[overflow] probe-too-long scope=%s n=%d window=%d..%d l=%d err=%v lane=%s", turn.Scope, batches, answer.window.start, answer.window.count, l, answer.err, lane.name)
+				continue
+			}
+			ordinaryFailed = true
 			if failureErr == nil {
 				failureErr = answer.err
 			}
@@ -102,7 +108,7 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 		}
 		appliedNow, applyErr := s.applyOverflowWindowBatch(r.Context(), turn, answers)
 		if applyErr != nil {
-			batchFailed = true
+			ordinaryFailed = true
 			if failureErr == nil {
 				failureErr = applyErr
 			}
@@ -116,12 +122,33 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 		if terminalErr != nil {
 			return applied, terminalErr
 		}
-		if budgetTooSmall && !batchFailed {
+		if budgetTooSmall && !ordinaryFailed && !contextOverflow {
 			feedback = ""
 			l = growOverflowBudget(l, l*2)
 			continue
 		}
-		if batchFailed {
+		if contextOverflow {
+			if ordinaryFailed && appliedNow == 0 {
+				failures++
+				if failures >= overflowFailureLimit {
+					reason := "batch failed"
+					if failureErr != nil {
+						reason = failureErr.Error()
+					}
+					return applied, fmt.Errorf("overflow: %d consecutive failures (last: %s)", failures, reason)
+				}
+			} else if appliedNow > 0 {
+				failures = 0
+			}
+			l = shrinkOverflowBudget(l)
+			if failureErr != nil {
+				feedback = failureErr.Error()
+			} else {
+				feedback = ""
+			}
+			continue
+		}
+		if ordinaryFailed {
 			if appliedNow == 0 {
 				failures++
 				if failures >= overflowFailureLimit {
@@ -134,7 +161,6 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 			} else {
 				failures = 0
 			}
-			l = shrinkOverflowBudget(l)
 			if failureErr != nil {
 				feedback = failureErr.Error()
 			} else {

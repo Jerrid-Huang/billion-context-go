@@ -106,6 +106,11 @@ func isContextOverflow(status int, body []byte) bool {
 // re-probing on every client retry.
 var errProbeTerminal = errors.New("upstream rejected the compression probe")
 
+// errProbeContextOverflow marks a probe window that is too large for the
+// provider. Only this outcome shrinks the window budget; ordinary probe
+// failures keep the window and count toward the consecutive-failure limit.
+var errProbeContextOverflow = errors.New("probe context overflow")
+
 // errProbeBudgetTooSmall means the current character budget cannot fit even one
 // compression unit in a window. It is not an upstream failure: the adaptive
 // loop grows the window instead of backing off.

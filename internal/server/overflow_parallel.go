@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -82,7 +83,7 @@ func (s *Server) probeOverflowFoldWindows(r *http.Request, turn *preparedTurn, l
 		}
 		if status < 200 || status >= 300 {
 			if isContextOverflow(status, respBody) {
-				return overflowWindowAnswer{window: w, err: fmt.Errorf("probe context overflow: status %d", status)}
+				return overflowWindowAnswer{window: w, err: fmt.Errorf("%w: status %d", errProbeContextOverflow, status)}
 			}
 			if terminalProbeStatus(status, respBody) {
 				return overflowWindowAnswer{window: w, err: fmt.Errorf("%w: probe status %d: %s", errProbeTerminal, status, truncateForLog(string(respBody), 300))}
@@ -125,6 +126,9 @@ func (s *Server) applyOverflowWindowBatch(ctx context.Context, turn *preparedTur
 	firstErr := error(nil)
 	for _, answer := range answers {
 		if answer.err != nil {
+			if errors.Is(answer.err, errProbeContextOverflow) || errors.Is(answer.err, errProbeBudgetTooSmall) {
+				continue
+			}
 			if firstErr == nil {
 				firstErr = answer.err
 			}
