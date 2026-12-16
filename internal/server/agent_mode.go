@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"billioncontext/internal/core"
-	"billioncontext/internal/flatledger"
 	"billioncontext/internal/jsonkit"
 )
 
@@ -302,7 +301,7 @@ func (n *flatNumbering) clone() *flatNumbering {
 	if n == nil {
 		return newFlatNumbering()
 	}
-	out := &flatNumbering{next: n.next, ids: make(map[flatledger.Hash]int, len(n.ids))}
+	out := &flatNumbering{next: n.next, ids: make(map[flatNumberingKey]int, len(n.ids))}
 	for id, number := range n.ids {
 		out.ids[id] = number
 	}

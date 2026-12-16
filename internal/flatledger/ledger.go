@@ -125,44 +125,51 @@ func (l *Ledger) leafCount(hash Hash, depth int) int {
 }
 
 // Render is the full pass the proxy uses: match, then expand every dead block
-// that is still visible, then number the blocks that remain visible.
+// that is still visible. Hits keeps match-discovery order, including blocks
+// that are later nested in a parent or expanded because they are dead.
 func (l *Ledger) Render(input []Hash, loose []Hash) Result {
 	matched := l.Match(input, loose)
-	view, spans := l.expandDead(matched.Output, matched.Spans, map[Hash]bool{}, 0)
-	result := Result{Output: view, Spans: spans, Rescued: matched.Rescued}
-	seen := make(map[Hash]bool, len(view))
-	for _, hash := range view {
-		block, ok := l.byID[hash]
-		if !ok || !block.Alive || seen[hash] {
-			continue
-		}
-		seen[hash] = true
-		result.Hits = append(result.Hits, Hit{Block: block})
-	}
+	view, spans, origins := l.expandDead(matched.Output, matched.Spans, matched.Origins, matched.Hits, map[Hash]bool{}, 0)
+	result := Result{Output: view, Spans: spans, Origins: origins, Hits: matched.Hits, Rescued: matched.Rescued}
 	return result
 }
 
 // expandDead replaces a dead block's id by its sequence, recursively: the view a
 // provider sees never contains a block the ledger no longer stands behind.
-func (l *Ledger) expandDead(output []Hash, spans []int, seen map[Hash]bool, depth int) ([]Hash, []int) {
+func (l *Ledger) expandDead(output []Hash, spans, origins []int, hits []Hit, seen map[Hash]bool, depth int) ([]Hash, []int, []int) {
 	if depth > 64 {
-		return output, spans
+		return output, spans, origins
 	}
 	expanded := make([]Hash, 0, len(output))
 	expandedSpans := make([]int, 0, len(spans))
+	expandedOrigins := make([]int, 0, len(origins))
 	for i, hash := range output {
 		block, ok := l.byID[hash]
 		if !ok || block.Alive || seen[hash] {
 			expanded = append(expanded, hash)
 			expandedSpans = append(expandedSpans, spans[i])
+			origin := -1
+			if i < len(origins) {
+				origin = origins[i]
+			}
+			expandedOrigins = append(expandedOrigins, origin)
 			continue
 		}
 		seen[hash] = true
-		inner, innerSpans := l.expandDead(block.Sequence(), l.splitSpan(block.Sequence(), spans[i]), seen, depth+1)
+		sequence := block.Sequence()
+		innerOrigins := make([]int, len(sequence))
+		for j := range innerOrigins {
+			innerOrigins[j] = -1
+		}
+		if i < len(origins) && origins[i] >= 0 && origins[i] < len(hits) && len(hits[origins[i]].Elements) == len(sequence) {
+			copy(innerOrigins, hits[origins[i]].Elements)
+		}
+		inner, innerSpans, innerOriginsOut := l.expandDead(sequence, l.splitSpan(sequence, spans[i]), innerOrigins, hits, seen, depth+1)
 		expanded = append(expanded, inner...)
 		expandedSpans = append(expandedSpans, innerSpans...)
+		expandedOrigins = append(expandedOrigins, innerOriginsOut...)
 	}
-	return expanded, expandedSpans
+	return expanded, expandedSpans, expandedOrigins
 }
 
 // New indexes the rows. Every row is a match candidate; alive only decides
@@ -255,9 +262,15 @@ func FromIdentity(id string) (Hash, bool) {
 	return out, true
 }
 
-// Hit is one block the matcher folded, with the number it gets in this request.
+// Hit is one match event: a block the matcher folded, in discovery order. It
+// includes blocks later nested inside a parent and dead blocks that Render
+// expands, because their numbers are already allocated at the match event.
 type Hit struct {
 	Block Block
+	// Elements holds the origin hit index for each element of Block.Sequence()
+	// when the match was folded, so Render can expand a dead block without
+	// losing the numbers of the child matches it absorbed.
+	Elements []int
 }
 
 // Result is the rendered hash view plus the blocks it references, in order.
@@ -271,7 +284,10 @@ type Result struct {
 	// fold it. The view walks input positions by these numbers, so the walk can
 	// never drift from what the matcher actually matched.
 	Spans []int
-	Hits  []Hit
+	// Origins is parallel to Output: -1 for a raw unit, otherwise the index in
+	// Hits of the match event that produced this block element.
+	Origins []int
+	Hits    []Hit
 	// Rescued counts the units that matched only in loose space: a block that
 	// would have died on a re-rendering and did not.
 	Rescued int
@@ -309,9 +325,10 @@ func (l *Ledger) Match(input []Hash, loose []Hash) Result {
 	}
 	run := &matcher{ledger: l}
 	result := Result{
-		Output: make([]Hash, 0, len(input)),
-		Loose:  make([]Hash, 0, len(input)),
-		Spans:  make([]int, 0, len(input)),
+		Output:  make([]Hash, 0, len(input)),
+		Loose:   make([]Hash, 0, len(input)),
+		Spans:   make([]int, 0, len(input)),
+		Origins: make([]int, 0, len(input)),
 	}
 	for i, hash := range input {
 		var looseHash Hash
@@ -321,18 +338,8 @@ func (l *Ledger) Match(input []Hash, loose []Hash) Result {
 		result.Output = append(result.Output, hash)
 		result.Loose = append(result.Loose, looseHash)
 		result.Spans = append(result.Spans, 1)
+		result.Origins = append(result.Origins, -1)
 		run.foldTail(&result, 0)
-	}
-	// Visible blocks are the ones whose ID survives in the view; a block folded
-	// into its parent is nested and never numbered on its own.
-	seen := make(map[Hash]bool, len(result.Output))
-	for _, hash := range result.Output {
-		block, ok := l.byID[hash]
-		if !ok || seen[hash] {
-			continue
-		}
-		seen[hash] = true
-		result.Hits = append(result.Hits, Hit{Block: block})
 	}
 	result.Rescued = run.rescued
 	return result
@@ -379,9 +386,20 @@ func (m *matcher) fold(result *Result, candidate Block, depth int) bool {
 	for _, size := range result.Spans[len(result.Spans)-span.elems:] {
 		covered += size
 	}
+	consumedOrigins := append([]int(nil), result.Origins[len(result.Origins)-span.elems:]...)
+	elements := make([]int, len(sequence))
+	for i := range elements {
+		elements[i] = -1
+	}
+	if len(consumedOrigins) == len(sequence) {
+		copy(elements, consumedOrigins)
+	}
+	hitIndex := len(result.Hits)
+	result.Hits = append(result.Hits, Hit{Block: candidate, Elements: elements})
 	result.Output = append(result.Output[:len(result.Output)-span.elems], candidate.ID())
 	result.Loose = append(result.Loose[:len(result.Loose)-span.elems], Hash{})
 	result.Spans = append(result.Spans[:len(result.Spans)-span.elems], covered)
+	result.Origins = append(result.Origins[:len(result.Origins)-span.elems], hitIndex)
 	m.rescued += span.loose
 	m.foldTail(result, depth+1)
 	return true

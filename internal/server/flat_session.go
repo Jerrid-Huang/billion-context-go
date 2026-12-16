@@ -13,8 +13,8 @@ import (
 )
 
 // flatSession is one downstream request's view over the unit ledger. It owns the
-// per-request block numbering: a block keeps its bNN for the whole request, a
-// block seen twice reuses it, and compress/delete re-match without forgetting
+// per-request block numbering: a match event keeps its bNN for the whole request
+// (a repeated block occurrence is a separate event), and compress/delete re-match without forgetting
 // numbers already handed out. Decompress only appends a section for the next
 // upstream round; the ledger is not touched.
 type flatSession struct {

@@ -11,24 +11,31 @@ import (
 	"billioncontext/internal/unit"
 )
 
-// flatNumbering fixes bNN for one downstream request: a block keeps its number
-// across all upstream rounds of that request, and a block seen twice reuses it.
+// flatNumbering assigns bNN to match events in match-discovery order for one
+// downstream request. A match event keeps its number across all upstream rounds
+// of that request; a repeated block occurrence is a separate event.
+type flatNumberingKey struct {
+	id         flatledger.Hash
+	occurrence int
+}
+
 type flatNumbering struct {
 	next int
-	ids  map[flatledger.Hash]int
+	ids  map[flatNumberingKey]int
 }
 
 func newFlatNumbering() *flatNumbering {
-	return &flatNumbering{ids: make(map[flatledger.Hash]int)}
+	return &flatNumbering{ids: make(map[flatNumberingKey]int)}
 }
 
-func (n *flatNumbering) number(id flatledger.Hash) int {
-	if existing, ok := n.ids[id]; ok {
+func (n *flatNumbering) number(id flatledger.Hash, occurrence int) int {
+	key := flatNumberingKey{id: id, occurrence: occurrence}
+	if existing, ok := n.ids[key]; ok {
 		return existing
 	}
 	number := n.next
 	n.next++
-	n.ids[id] = number
+	n.ids[key] = number
 	return number
 }
 
@@ -134,6 +141,17 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 		looseHashes = append(looseHashes, hash)
 	}
 	result := ledger.Render(hashes, looseHashes)
+	// Allocate bNN for every match event, in match-discovery order. A nested or
+	// dead block already consumes a number even though it is not in the visible
+	// output; the visible view.Blocks is only a numbered subset.
+	hitNumbers := make([]int, len(result.Hits))
+	occurrences := make(map[flatledger.Hash]int, len(result.Hits))
+	for i, hit := range result.Hits {
+		id := hit.Block.ID()
+		occurrence := occurrences[id]
+		occurrences[id] = occurrence + 1
+		hitNumbers[i] = numbering.number(id, occurrence)
+	}
 	// The last real user message may be swallowed by a matched block (a forked
 	// or replayed conversation, or a block another scope already owns). Remember
 	// its unit so the session can append that one message at the end of the view.
@@ -181,7 +199,10 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 	shapes := make([]string, 0, len(result.Output))
 	for j, hash := range result.Output {
 		if block, ok := ledger.Lookup(hash); ok {
-			number := numbering.number(hash)
+			number := numbering.number(hash, 0)
+			if j < len(result.Origins) && result.Origins[j] >= 0 && result.Origins[j] < len(hitNumbers) {
+				number = hitNumbers[result.Origins[j]]
+			}
 			want := result.Spans[j]
 			covered := want
 			mark := ""
