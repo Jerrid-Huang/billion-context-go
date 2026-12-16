@@ -1150,6 +1150,13 @@ func GoogleToCore(body *GoogleRequestBody) GoogleFlat {
 		if isModel {
 			role = core.RoleAssistant
 		}
+		hadThought := false
+		for _, part := range parts {
+			if part.isThoughtText() {
+				hadThought = true
+				break
+			}
+		}
 
 		for _, part := range parts {
 			response := part.FunctionResponse
@@ -1296,6 +1303,10 @@ func GoogleToCore(body *GoogleRequestBody) GoogleFlat {
 			msg.ToolName = &name
 			msg.ToolCallID = &callID
 			msg.RawGoogleParts = []jsonkit.RawMessage{marshalPartRaw(part)}
+			// A function call split from a thought-bearing model turn keeps
+			// the knowledge that thinking existed, so its unit can render an
+			// empty thought part if it does not own the thought unit.
+			msg.ReasoningPresent = hadThought
 			if part.ThoughtSignature != nil {
 				msg.GoogleThoughtSignature = *part.ThoughtSignature
 			}
@@ -1407,6 +1418,9 @@ func CoreToGoogle(messages []BiliMessage, model string) []GoogleContent {
 			}
 			switch message.ContentType {
 			case core.ContentReasoning:
+				if message.TextBody() == "" && message.ReasoningPresent && len(modelParts.reasoning) > 0 {
+					break
+				}
 				modelParts.reasoning = append(modelParts.reasoning, reasoningPart(message))
 			case core.ContentToolCall:
 				if message.ACPPrefix != "" {

@@ -1444,6 +1444,7 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 	sysDevHead := true
 	headRole := ""
 	idx := 0
+	reasoningPending := false
 	for wireIndex := range items {
 		if skipped != nil && skipped[wireIndex] {
 			continue
@@ -1468,11 +1469,13 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 			message.ID = clusters.next(wire.MessageIdentity(message))
 			message.RawResponsesItem = item.bytes()
 			projection.Msgs = append(projection.Msgs, message)
+			reasoningPending = true
 		case "message":
 			content := analyzeContent(item.Content)
 			text := content.messageText()
 			role := item.Role
 			if role == "system" || role == "developer" {
+				reasoningPending = false
 				if sysDevHead {
 					if headRole == "" {
 						headRole = role
@@ -1491,6 +1494,9 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 				message.ID = clusters.next(wire.MessageIdentity(message))
 				projection.Msgs = append(projection.Msgs, message)
 			} else if role == "user" || (role == "assistant" && text != "") {
+				if role != "assistant" {
+					reasoningPending = false
+				}
 				if role == "user" && content.splittable() {
 					for _, part := range content.parts {
 						switch part.kind {
@@ -1533,6 +1539,7 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 							message.RawResponsesItem = item.bytes()
 							projection.Msgs = append(projection.Msgs, message)
 							effectiveText = rest
+							reasoningPending = true
 						}
 					}
 					hasImage := content.hasImage()
@@ -1565,6 +1572,7 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 			message.CanonicalArgs = wire.CanonicalToolArgs(arguments)
 			message.ToolName = textPtr(item.Name)
 			message.ToolCallID = textPtr(item.CallID)
+			message.ReasoningPresent = reasoningPending
 			message.ID = clusters.next(wire.MessageIdentity(message))
 			message.RawResponsesItem = item.bytes()
 			projection.Msgs = append(projection.Msgs, message)
@@ -1581,6 +1589,7 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 			noteResponsesOutputMedia(&message, item.Output)
 			message.ID = clusters.next(wire.MessageIdentity(message))
 			projection.Msgs = append(projection.Msgs, message)
+			reasoningPending = false
 		case "computer_call", "computer_call_output", "file_search_call", "web_search_call", "image_generation_call", "code_interpreter_call", "mcp_call":
 			reasoningID := wire.CanonicalOpaqueSeed(item.bytes())
 			message := newBiliMessage(core.RoleAssistant, core.ContentReasoning, reasoningID)
@@ -1602,6 +1611,7 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 			message.CanonicalArgs = wire.CanonicalToolArgs(arguments)
 			message.ToolName = textPtr(name)
 			message.ToolCallID = textPtr(callID)
+			message.ReasoningPresent = reasoningPending
 			message.ID = clusters.next(wire.MessageIdentity(message))
 			message.RawResponsesItem = item.bytes()
 			projection.Msgs = append(projection.Msgs, message)
@@ -1623,7 +1633,9 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 			noteResponsesOutputMedia(&message, item.Output)
 			message.ID = clusters.next(wire.MessageIdentity(message))
 			projection.Msgs = append(projection.Msgs, message)
+			reasoningPending = false
 		default:
+			reasoningPending = false
 			if !item.isOpaque() {
 				projection.Preamble = append(projection.Preamble, item)
 			}
@@ -1971,6 +1983,13 @@ func itemCustomToolCallOutputItem(callID, output string) ResponseInputItem {
 	return itemFromObject(object)
 }
 
+func itemReasoningItem() ResponseInputItem {
+	object := newRawObject()
+	object.setString("type", "reasoning")
+	object.set("summary", marshalRawArray(nil))
+	return itemFromObject(object)
+}
+
 func rawItemOf(message BiliMessage) *ResponseInputItem {
 	if len(message.RawResponsesItem) == 0 {
 		return nil
@@ -2072,8 +2091,10 @@ func flushUserRun(out *[]ResponseInputItem, run []BiliMessage) {
 func CoreToResponses(messages []BiliMessage, customToolCallIDs map[string]bool) []ResponseInputItem {
 	out := make([]ResponseInputItem, 0)
 	userRun := make([]BiliMessage, 0)
+	hasReasoning := false
 	for _, message := range messages {
 		if message.Role == core.RoleUser {
+			hasReasoning = false
 			userRun = append(userRun, message)
 			continue
 		}
@@ -2082,6 +2103,7 @@ func CoreToResponses(messages []BiliMessage, customToolCallIDs map[string]bool) 
 		raw := rawItemOf(message)
 		switch message.Role {
 		case core.RoleSystem:
+			hasReasoning = false
 			isSysDevRaw := raw != nil && (raw.typeIsUndefined() || raw.Type == "message") && (raw.Role == "system" || raw.Role == "developer")
 			if isSysDevRaw {
 				text := message.TaggedText()
@@ -2121,9 +2143,14 @@ func CoreToResponses(messages []BiliMessage, customToolCallIDs map[string]bool) 
 			case core.ContentReasoning:
 				if raw != nil {
 					out = append(out, *raw)
+					hasReasoning = true
+				} else if message.ReasoningPresent && !hasReasoning {
+					out = append(out, itemReasoningItem())
+					hasReasoning = true
 				}
 			}
 		case core.RoleTool:
+			hasReasoning = false
 			callID := ""
 			if message.ToolCallID != nil {
 				callID = *message.ToolCallID

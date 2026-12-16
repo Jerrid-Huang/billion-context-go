@@ -66,17 +66,15 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 	units := make([]Unit, 0, len(messages))
 	sources := make([][]int, 0, len(messages))
 	pending := make(map[string]int)
-	// Reasoning never forms a unit of its own: a lane that carries it and one that
-	// drops it must produce the same sequence, so the message rides along with its
-	// neighbour (leading reasoning joins the next unit, trailing reasoning joins
-	// the last one).
-	var carried []int
 	for at, m := range messages {
-		if m.ContentType == core.ContentReasoning {
-			carried = append(carried, at)
-			continue
-		}
 		switch m.ContentType {
+		case core.ContentReasoning:
+			// Reasoning is its own unit: thinking must never be bundled with the
+			// tool call that follows it. Wire encoders add an empty thinking
+			// placeholder to a tool unit when the original turn had reasoning, so a
+			// tool unit stays valid even after its reasoning unit is folded away.
+			units = append(units, Unit{Kind: KindMessage, Message: m})
+			sources = append(sources, []int{at})
 		case core.ContentToolCall:
 			id := deref(m.ToolCallID)
 			if id != "" {
@@ -85,8 +83,7 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 				}
 			}
 			units = append(units, Unit{Kind: KindTool, Call: m})
-			sources = append(sources, append(carried, at))
-			carried = nil
+			sources = append(sources, []int{at})
 			if id != "" {
 				pending[id] = len(units) - 1
 			}
@@ -101,21 +98,12 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 			}
 			copy := m
 			units[idx].Result = &copy
-			sources[idx] = append(sources[idx], append(carried, at)...)
-			carried = nil
+			sources[idx] = append(sources[idx], at)
 			delete(pending, id)
 		default:
 			units = append(units, Unit{Kind: KindMessage, Message: m})
-			sources = append(sources, append(carried, at))
-			carried = nil
+			sources = append(sources, []int{at})
 		}
-	}
-	if len(carried) > 0 {
-		if len(units) == 0 {
-			units = append(units, Unit{Kind: KindMessage, Message: messages[carried[0]]})
-			sources = append(sources, nil)
-		}
-		sources[len(sources)-1] = append(sources[len(sources)-1], carried...)
 	}
 	for id := range pending {
 		return nil, nil, fmt.Errorf("tool call %q has no result", id)

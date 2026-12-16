@@ -534,6 +534,13 @@ func AnthropicToCore(body *AnthropicRequestBody) Flat {
 		if m.Content.IsString() {
 			blocks = []AnthropicBlock{{Type: "text", TextBlock: &AnthropicTextBlock{Type: "text", Text: m.Content.Text}}}
 		}
+		hasThinking := false
+		for _, b := range blocks {
+			if b.Type == "thinking" && b.ThinkingBlock != nil {
+				hasThinking = true
+				break
+			}
+		}
 		for _, b := range blocks {
 			switch b.Type {
 			case "text":
@@ -562,6 +569,10 @@ func AnthropicToCore(body *AnthropicRequestBody) Flat {
 				msg.ToolName = &name
 				msg.ToolCallID = &id
 				msg.ID = clusters.next(wire.MessageIdentity(msg))
+				// Tool calls split from a thinking assistant message keep the
+				// knowledge that the turn had thinking, so a tool unit that does
+				// not own the thinking unit renders an empty thinking block.
+				msg.ReasoningPresent = hasThinking
 				toolNames[tu.ID] = tu.Name
 				if isTruthyJSON(tu.CacheControl) {
 					flat.CacheControls[msg.ID] = tu.CacheControl
@@ -765,15 +776,35 @@ func CoreToAnthropic(messages []BiliMessage, cacheControls map[string]jsonkit.Ra
 			}
 			currentBlocks = append(currentBlocks, AnthropicBlock{Type: "tool_result", ToolResultBlock: tr})
 		case core.ContentReasoning:
-			currentBlocks = append(currentBlocks, AnthropicBlock{Type: "thinking", ThinkingBlock: &AnthropicThinking{
+			thinkingBlock := AnthropicBlock{Type: "thinking", ThinkingBlock: &AnthropicThinking{
 				Type:      "thinking",
 				Thinking:  m.TextBody(),
 				Signature: m.ThinkingSignature,
-			}})
+			}}
+			if m.TextBody() == "" && m.ReasoningPresent {
+				// An empty reasoning placeholder only supplies the missing thinking
+				// block for a split tool unit. Do not stack it behind a real
+				// thinking block already present in this assistant message.
+				if hasThinkingBlock(currentBlocks) {
+					break
+				}
+				currentBlocks = append([]AnthropicBlock{thinkingBlock}, currentBlocks...)
+				break
+			}
+			currentBlocks = append(currentBlocks, thinkingBlock)
 		}
 	}
 	flush()
 	return healIllegalSystemPositions(out)
+}
+
+func hasThinkingBlock(blocks []AnthropicBlock) bool {
+	for _, block := range blocks {
+		if block.Type == "thinking" && block.ThinkingBlock != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // InsertBeforeTrailingSystemRun inserts additions before the trailing system run.

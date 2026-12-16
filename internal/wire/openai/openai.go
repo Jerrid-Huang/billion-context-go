@@ -831,7 +831,11 @@ func OpenAIToCore(body *OpenAIRequestBody) Flat {
 					toolNames[id] = toolName
 				}
 				msg.ID = clusters.next(wire.MessageIdentity(msg))
-				msg.ReasoningPresent = blankEcho
+				// Every split tool-call message remembers that its original
+				// assistant turn carried reasoning. A tool unit that lost the
+				// reasoning unit (or was split from it) renders an empty
+				// reasoning_content instead of dropping the field.
+				msg.ReasoningPresent = fieldPresent || reasoning != ""
 				msgs = append(msgs, msg)
 			}
 		case "tool":
