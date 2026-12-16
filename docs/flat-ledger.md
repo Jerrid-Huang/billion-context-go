@@ -23,9 +23,8 @@ CREATE INDEX idx_summary_blocks_loose_last ON summary_blocks (loose_last);
 ```
 
 A unit is one wire message, or a tool call together with the results that answer
-it. Reasoning rides with its neighbouring unit so a lane that carries it and
-one that drops it produce the same unit sequence. **Every hash in the engine is
-per unit.** The rendered view carries exactly
+it. A reasoning message is its own unit; thinking is never bundled with the
+tool call that follows it. **Every hash in the engine is per unit.** The rendered view carries exactly
 one hash per element - the unit hash for a unit, the block id for a summary -
 and never one hash per wire message: a tool pair is two messages but one unit,
 so a fold sequence must contain it once. `units` may hold either a unit hash or
@@ -33,11 +32,11 @@ another block's id (nested fold). Every `last_hash` is unique across the whole
 table, so a compress that ends on an already-used hash is rejected with the
 reason instead of overwriting.
 
-A tool unit that does not own a reasoning message is rendered with an empty
-thinking placeholder when its call came from an assistant turn that carried
-reasoning. The placeholder keeps the tool call valid on every wire protocol
-(for example DeepSeek chat completions requires `reasoning_content` on every
-assistant message with `tool_calls`).
+When a tool unit's original assistant turn carried reasoning, the view renders
+an empty thinking message before its tool call. The real reasoning is a separate
+unit and may be folded away; the empty placeholder is what keeps the tool call
+valid on every wire protocol (for example DeepSeek chat completions requires
+`reasoning_content` on every assistant message with `tool_calls`).
 
 A block's id is `H(summary || last_hash)`: the ending alone already
 disambiguates the row, and folding the summary in means re-compressing the same

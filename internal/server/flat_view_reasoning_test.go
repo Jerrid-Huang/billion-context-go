@@ -22,18 +22,19 @@ func TestFlatViewAddsEmptyThinkingToSplitToolUnits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(view.Messages) != 6 {
-		t.Fatalf("view has %d messages, want 6 (reasoning + call/result pair + synthetic thinking + call/result pair): %#v", len(view.Messages), view.Messages)
+	if len(view.Messages) != 7 {
+		t.Fatalf("view has %d messages, want 7 (reasoning + two synthetic thinking placeholders + two call/result pairs): %#v", len(view.Messages), view.Messages)
 	}
 	wantTypes := []core.MessageContentType{
 		core.ContentReasoning,
+		core.ContentReasoning,
 		core.ContentToolCall,
 		core.ContentToolResult,
 		core.ContentReasoning,
 		core.ContentToolCall,
 		core.ContentToolResult,
 	}
-	wantUnit := []int{0, 0, 0, 1, 1, 1}
+	wantUnit := []int{0, 1, 1, 1, 2, 2, 2}
 	for i, message := range view.Messages {
 		if message.ContentType != wantTypes[i] {
 			t.Fatalf("message %d content type = %q, want %q", i, message.ContentType, wantTypes[i])
@@ -45,12 +46,12 @@ func TestFlatViewAddsEmptyThinkingToSplitToolUnits(t *testing.T) {
 	if view.Messages[0].TextBody() != "think" {
 		t.Fatalf("first reasoning = %q, want think", view.Messages[0].TextBody())
 	}
-	for _, index := range []int{3} {
+	for _, index := range []int{1, 4} {
 		if view.Messages[index].TextBody() != "" || !view.Messages[index].ReasoningPresent {
 			t.Fatalf("synthetic thinking at %d = %#v, want empty reasoning placeholder", index, view.Messages[index])
 		}
 	}
-	wantRefs := []int{0, 3}
+	wantRefs := []int{0, 1, 4}
 	for i, want := range wantRefs {
 		if view.RefAt[i] != want {
 			t.Fatalf("RefAt[%d] = %d, want %d", i, view.RefAt[i], want)
