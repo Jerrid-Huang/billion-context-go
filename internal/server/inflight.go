@@ -116,6 +116,11 @@ func (s *Server) requestsReport() []map[string]any {
 	s.inflightMu.Lock()
 	for _, entry := range s.inflight {
 		busy[entry.scope] = true
+		// Emergency-compression probes are shown in the emergency table's
+		// in-flight column, not as ordinary requests in the request table.
+		if entry.lane == "probe" {
+			continue
+		}
 		out = append(out, map[string]any{
 			"scope":      entry.scope,
 			"lane":       entry.lane,
