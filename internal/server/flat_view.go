@@ -247,13 +247,20 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 			nextUnit++
 			view.VisibleUnits = append(view.VisibleUnits, info.unit)
 			sources := table.Messages(info.unit)
-			// A tool unit is rendered with an empty thinking placeholder when the
-			// assistant turn it came from carried reasoning. The real reasoning is
-			// its own unit, so a fold may remove it; the placeholder keeps every
-			// protocol's tool call valid (DeepSeek requires reasoning_content on
-			// every assistant tool-call message in a thinking loop).
+			// A tool unit that does not own a reasoning message is rendered with an
+			// empty thinking placeholder when its call came from an assistant turn
+			// that carried reasoning. The placeholder keeps every protocol's tool
+			// call valid (DeepSeek requires reasoning_content on every assistant
+			// tool-call message in a thinking loop).
 			injectedThinking := false
-			if len(sources) > 0 && clean[sources[0]].ContentType == core.ContentToolCall && clean[sources[0]].ReasoningPresent {
+			hasReasoning := false
+			for _, at := range sources {
+				if clean[at].ContentType == core.ContentReasoning {
+					hasReasoning = true
+					break
+				}
+			}
+			if !hasReasoning && len(sources) > 0 && clean[sources[0]].ContentType == core.ContentToolCall && clean[sources[0]].ReasoningPresent {
 				view.RefAt = append(view.RefAt, len(view.Messages))
 				empty := ""
 				thinking := core.CoreMessage{
