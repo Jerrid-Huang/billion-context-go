@@ -20,7 +20,7 @@ type foldLane struct {
 }
 
 // foldEmergency is the single emergency-compression loop. It sends a whole
-// batch of compression windows concurrently (bounded by overflowParallelProbes)
+// batch of compression windows concurrently with no concurrency cap
 // and adapts the character budget from the batch outcome: any failed request
 // backs the window off, all-success grows it. There is no separate calibration
 // probe; the compression requests themselves carry the current window.

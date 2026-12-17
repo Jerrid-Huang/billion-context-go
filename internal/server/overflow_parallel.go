@@ -13,9 +13,6 @@ import (
 )
 
 const (
-	// overflowParallelProbes bounds how many chunk probes are in flight. The
-	// upstream is shared with live traffic, so this stays small on purpose.
-	overflowParallelProbes = 4
 	// overflowParallelProbeTimeout caps one chunk probe. Without it a stalled
 	// upstream call blocks the whole batch, because the batch is committed at once.
 	overflowParallelProbeTimeout = 15 * time.Minute
@@ -35,22 +32,20 @@ type overflowWindowAnswer struct {
 	err     error
 }
 
-// probeOverflowWindows runs one probe per window with a bounded worker pool and
-// returns the answers in window order. Each probe reports the window it actually
-// used (a probe may trim the slice to the character budget).
+// probeOverflowWindows runs one probe per window concurrently with no
+// concurrency cap and returns the answers in window order. Each probe reports
+// the window it actually used (a probe may trim the slice to the character
+// budget).
 func (s *Server) probeOverflowWindows(windows []overflowWindow, probe func(overflowWindow) overflowWindowAnswer) []overflowWindowAnswer {
 	answers := make([]overflowWindowAnswer, len(windows))
 	if len(windows) == 0 {
 		return answers
 	}
-	sem := make(chan struct{}, overflowParallelProbes)
 	var wg sync.WaitGroup
 	for i := range windows {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
 			answers[i] = probe(windows[i])
 		}(i)
 	}

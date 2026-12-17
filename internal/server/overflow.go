@@ -82,6 +82,20 @@ func isContextOverflow(status int, body []byte) bool {
 	}
 	text := strings.ToLower(string(body))
 	for _, needle := range []string{
+		// Broad English word stems: providers phrase length errors very
+		// differently, so any exceed/token/long/length signal is actionable.
+		"exceed",
+		"token",
+		"long",
+		"length",
+		// Common Chinese phrasings for the same condition.
+		"超过",
+		"超出",
+		"过长",
+		"超长",
+		"超限",
+		"长度",
+		"令牌",
 		"context_length_exceeded",
 		"maximum context length",
 		"context length",
