@@ -384,6 +384,50 @@ func noteResponsesOutputMedia(msg *BiliMessage, raw jsonkit.RawMessage) {
 	noteResponsesOutputPart(msg, raw)
 }
 
+func responsesOutputContentParts(raw jsonkit.RawMessage) []core.ContentPart {
+	if len(raw) == 0 {
+		return nil
+	}
+	var raws []jsonkit.RawMessage
+	if jsonkit.Unmarshal(raw, &raws) != nil {
+		raws = []jsonkit.RawMessage{raw}
+	}
+	parts := make([]core.ContentPart, 0, len(raws))
+	for _, item := range raws {
+		var object map[string]jsonkit.RawMessage
+		if jsonkit.Unmarshal(item, &object) != nil {
+			return nil
+		}
+		kind, _ := decodeJSONString(object["type"])
+		switch kind {
+		case "input_text", "output_text", "text":
+			text, ok := decodeJSONString(object["text"])
+			if !ok {
+				return nil
+			}
+			if text != "" {
+				parts = append(parts, wire.TextContentPart(text))
+			}
+		case "input_image":
+			url, _ := decodeJSONString(object["image_url"])
+			if url == "" {
+				return nil
+			}
+			if mediaType, base64Data, ok := decodeDataURL(url); ok {
+				parts = append(parts, wire.ImageContentPartFromBase64(base64Data, mediaType))
+			} else {
+				parts = append(parts, wire.ImageContentPartFromSeed(url, ""))
+			}
+		default:
+			return nil
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return parts
+}
+
 func noteResponsesOutputPart(msg *BiliMessage, raw jsonkit.RawMessage) {
 	var object map[string]jsonkit.RawMessage
 	if jsonkit.Unmarshal(raw, &object) != nil {
@@ -1592,6 +1636,7 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 			}
 			message.RawResponsesItem = item.bytes()
 			noteResponsesOutputMedia(&message, item.Output)
+			message.ContentParts = responsesOutputContentParts(item.Output)
 			message.ID = clusters.next(wire.MessageIdentity(message))
 			projection.Msgs = append(projection.Msgs, message)
 			reasoningPending = false
@@ -1636,6 +1681,7 @@ func ResponsesToCore(body *ResponsesRequestBody) ResponsesProjection {
 			}
 			message.RawResponsesItem = item.bytes()
 			noteResponsesOutputMedia(&message, item.Output)
+			message.ContentParts = responsesOutputContentParts(item.Output)
 			message.ID = clusters.next(wire.MessageIdentity(message))
 			projection.Msgs = append(projection.Msgs, message)
 			reasoningPending = false

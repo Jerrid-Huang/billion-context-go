@@ -106,6 +106,32 @@ func ImageFactsOfBase64(data string) ImageFacts {
 // MediaSeedOfBase64 is ImageFactsOfBase64's identity-only view.
 func MediaSeedOfBase64(data string) string { return ImageFactsOfBase64(data).Seed }
 
+// TextContentPart builds one ordered text segment in the shared
+// user/tool-result content shape.
+func TextContentPart(text string) core.ContentPart {
+	return core.ContentPart{Kind: core.ContentPartText, Text: text}
+}
+
+// ImageContentPartFromBase64 builds one image segment and reuses the single
+// decode/hash pass for its width, height and encoded length.
+func ImageContentPartFromBase64(data, mediaType string) core.ContentPart {
+	facts := ImageFactsOfBase64(data)
+	return core.ContentPart{
+		Kind:            core.ContentPartImage,
+		ImageSeed:       facts.Seed,
+		ImageWidth:      facts.Width,
+		ImageHeight:     facts.Height,
+		ImageEncodedLen: len(data),
+		ImageMediaType:  mediaType,
+	}
+}
+
+// ImageContentPartFromSeed builds one image segment whose identity is a URL,
+// opaque seed or already-computed pixel hash.
+func ImageContentPartFromSeed(seed, mediaType string) core.ContentPart {
+	return core.ContentPart{Kind: core.ContentPartImage, ImageSeed: seed, ImageMediaType: mediaType}
+}
+
 // pixelMediaSeed decodes an image and hashes its canonical NRGBA pixels. The
 // hash includes dimensions so differently shaped images cannot collide. Only
 // this hash is kept; the decoded image is not reused or re-encoded anywhere.

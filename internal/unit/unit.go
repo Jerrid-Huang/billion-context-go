@@ -321,7 +321,11 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 		table.UnitOf[i] = -1
 	}
 	for unit := range units {
-		table.IDs[unit] = units[unit].Hash()
+		msgs := make([]core.CoreMessage, 0, len(sources[unit]))
+		for _, at := range sources[unit] {
+			msgs = append(msgs, messages[at])
+		}
+		table.IDs[unit] = hashUnit(units[unit], msgs)
 		for _, at := range sources[unit] {
 			table.UnitOf[at] = unit
 		}
@@ -329,43 +333,98 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 	return table, nil
 }
 
-// Hash is the protocol-neutral unit identity. There are deliberately no type
-// tags or length prefixes: fields are concatenated in fixed order, and tool
-// arguments are canonicalized before hashing. A wire switch must never change
-// it, so render-only differences (tool-call markup, every whitespace rune) are
-// removed before hashing.
-func (u Unit) Hash() string {
+// Hash is the protocol-neutral unit identity for callers that have only the
+// Unit itself. BuildTable uses hashUnit with the complete source message list
+// so merged user/tool segments stay in source order.
+func (u Unit) Hash() string { return hashUnit(u, u.Messages()) }
+
+type contentSegment struct {
+	image bool
+	text  string
+	seed  string
+}
+
+func messageContentSegments(m core.CoreMessage) []contentSegment {
+	if len(m.ContentParts) > 0 {
+		out := make([]contentSegment, 0, len(m.ContentParts))
+		for _, part := range m.ContentParts {
+			switch part.Kind {
+			case core.ContentPartText:
+				if part.Text != "" {
+					out = append(out, contentSegment{text: part.Text})
+				}
+			case core.ContentPartImage:
+				if part.ImageSeed != "" {
+					out = append(out, contentSegment{image: true, seed: part.ImageSeed})
+				}
+			}
+		}
+		return out
+	}
+	text := unitText(m)
+	if m.ContentType == core.ContentToolResult {
+		text = canonicalToolResultText(m)
+	}
+	out := make([]contentSegment, 0, 1)
+	if text != "" {
+		out = append(out, contentSegment{text: text})
+	}
+	for _, seed := range mediaSeeds(m) {
+		if seed != "" {
+			out = append(out, contentSegment{image: true, seed: seed})
+		}
+	}
+	return out
+}
+
+func hashContentSegments(messages []core.CoreMessage) []string {
+	parts := make([]string, 0, len(messages))
+	for i := range messages {
+		if isTransparent(messages[i]) {
+			continue
+		}
+		for _, segment := range messageContentSegments(messages[i]) {
+			if segment.image {
+				parts = append(parts, "i:"+segment.seed)
+				continue
+			}
+			sum := sha256.Sum256([]byte(canonicalText(segment.text)))
+			parts = append(parts, "t:"+hex.EncodeToString(sum[:]))
+		}
+	}
+	return parts
+}
+
+func writeContentSegments(h io.Writer, messages []core.CoreMessage) {
+	for _, part := range hashContentSegments(messages) {
+		io.WriteString(h, part)
+	}
+}
+
+func hashUnit(u Unit, source []core.CoreMessage) string {
 	h := sha256.New()
 	switch u.Kind {
 	case KindTool:
 		io.WriteString(h, deref(u.Call.ToolName))
 		io.WriteString(h, canonicalArgsOf(u.Call))
-		// The error flags are protocol metadata, not content: an Anthropic
-		// tool_result carries is_error while an OpenAI tool message has no such
-		// field, so hashing them would make the same turn change identity when
-		// the client switches wire protocols.
+		// The error flags are protocol metadata, not content.
 		if u.Result != nil {
 			h.Write([]byte{1})
-			io.WriteString(h, canonicalToolResultText(*u.Result))
-			for _, seed := range mediaSeeds(*u.Result) {
-				io.WriteString(h, seed)
-			}
+			writeContentSegments(h, []core.CoreMessage{*u.Result})
 		} else {
 			h.Write([]byte{0})
 		}
-		for _, seed := range mediaSeeds(u.Call) {
-			io.WriteString(h, seed)
+		for _, segment := range messageContentSegments(u.Call) {
+			if segment.image {
+				io.WriteString(h, "i:"+segment.seed)
+			}
 		}
 	default:
 		io.WriteString(h, string(hashContentType(u.Message.ContentType)))
-		if u.Message.ContentType == core.ContentToolResult {
-			io.WriteString(h, canonicalToolResultText(u.Message))
-		} else {
-			io.WriteString(h, unitText(u.Message))
+		if len(source) == 0 {
+			source = u.Messages()
 		}
-		for _, seed := range mediaSeeds(u.Message) {
-			io.WriteString(h, seed)
-		}
+		writeContentSegments(h, source)
 	}
 	return "u_" + hex.EncodeToString(h.Sum(nil))
 }

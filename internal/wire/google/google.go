@@ -1113,6 +1113,83 @@ func toolResponseTextRaw(raw jsonkit.RawMessage) string {
 	return orderedText(value)
 }
 
+func googleResponseContentParts(response *GoogleFunctionResponse) []core.ContentPart {
+	parts := make([]core.ContentPart, 0, 2)
+	if text := toolResponseTextRaw(response.Response); text != "" && text != "{}" {
+		parts = append(parts, wire.TextContentPart(text))
+	}
+	if len(response.raw) > 0 {
+		if value, err := parseOrderedJSON(response.raw); err == nil {
+			googleResponseImageParts(&parts, value)
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return parts
+}
+
+func googleResponseImageParts(parts *[]core.ContentPart, value orderedJSON) {
+	switch value.kind {
+	case orderedArray:
+		for _, child := range value.array {
+			googleResponseImageParts(parts, child)
+		}
+	case orderedObject:
+		for i, key := range value.keys {
+			child := value.values[i]
+			switch key {
+			case "inlineData":
+				if data, mediaType, ok := googleInlineDataPart(child); ok {
+					*parts = append(*parts, wire.ImageContentPartFromBase64(data, mediaType))
+					continue
+				}
+			case "fileData":
+				if seed, ok := googleFileDataSeed(child); ok {
+					*parts = append(*parts, wire.ImageContentPartFromSeed(seed, ""))
+					continue
+				}
+			}
+			googleResponseImageParts(parts, child)
+		}
+	}
+}
+
+func googleInlineDataPart(value orderedJSON) (string, string, bool) {
+	if value.kind != orderedObject {
+		return "", "", false
+	}
+	data, mediaType := "", ""
+	for i, key := range value.keys {
+		child := value.values[i]
+		if child.kind != orderedString {
+			continue
+		}
+		switch key {
+		case "data":
+			data = child.str
+		case "mimeType", "mediaType":
+			mediaType = child.str
+		}
+	}
+	if data == "" {
+		return "", "", false
+	}
+	return data, mediaType, true
+}
+
+func googleFileDataSeed(value orderedJSON) (string, bool) {
+	if value.kind != orderedObject {
+		return "", false
+	}
+	for i, key := range value.keys {
+		if (key == "fileUri" || key == "file_uri") && value.values[i].kind == orderedString && value.values[i].str != "" {
+			return value.values[i].str, true
+		}
+	}
+	return "", false
+}
+
 func marshalPartRaw(part GooglePart) jsonkit.RawMessage {
 	encoded, err := jsonkit.MarshalNoEscapeHTML(part)
 	if err != nil {
@@ -1199,6 +1276,7 @@ func GoogleToCore(body *GoogleRequestBody) GoogleFlat {
 			msg.ToolCallID = &callID
 			msg.RawGoogleParts = []jsonkit.RawMessage{marshalPartRaw(part)}
 			noteGoogleResponseMedia(&msg, response)
+			msg.ContentParts = googleResponseContentParts(response)
 			msg.ID = clusters.next(wire.MessageIdentity(msg))
 			if callID == "" {
 				callID = msg.ID

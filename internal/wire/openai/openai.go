@@ -844,6 +844,7 @@ func OpenAIToCore(body *OpenAIRequestBody) Flat {
 				name = toolNames[message.ToolCallID]
 			}
 			msg := newBiliMessage(core.RoleTool, core.ContentToolResult, text)
+			msg.ContentParts = openAIContentParts(message.Content)
 			callID := message.ToolCallID
 			msg.ToolCallID = &callID
 			if name != "" {
@@ -1259,6 +1260,47 @@ func noteOpenAIContentMedia(msg *BiliMessage, content OpenAIContent) {
 		wire.AddMediaSeed(msg, string(partRaw(part)))
 		wire.MarkMediaUnrecoverable(msg)
 	}
+}
+
+// openAIContentParts normalizes a tool message's content[] array into the
+// same ordered text/image segment sequence used for user content. Unsupported
+// part kinds return nil so the legacy raw handling remains the fallback.
+func openAIContentParts(content OpenAIContent) []core.ContentPart {
+	if !content.IsArray || len(content.Parts) == 0 {
+		return nil
+	}
+	parts := make([]core.ContentPart, 0, len(content.Parts))
+	for _, part := range content.Parts {
+		switch {
+		case part.StringValue != nil:
+			if *part.StringValue != "" {
+				parts = append(parts, wire.TextContentPart(*part.StringValue))
+			}
+		case part.Type == "text" && part.Text != nil:
+			if *part.Text != "" {
+				parts = append(parts, wire.TextContentPart(*part.Text))
+			}
+		case part.Type == "image_url":
+			url := ""
+			if part.ImageURL != nil {
+				url = part.ImageURL.URL
+			}
+			if url == "" {
+				return nil
+			}
+			if mediaType, data, ok := parseDataURL(url); ok {
+				parts = append(parts, wire.ImageContentPartFromBase64(data, mediaType))
+				continue
+			}
+			parts = append(parts, wire.ImageContentPartFromSeed(url, ""))
+		default:
+			return nil
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return parts
 }
 
 func openAIContentHasNonText(content OpenAIContent) bool {

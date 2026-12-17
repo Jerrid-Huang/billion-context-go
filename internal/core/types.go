@@ -30,6 +30,30 @@ const (
 	ContentReasoning  MessageContentType = "reasoning"
 )
 
+// ContentPartKind classifies one ordered content segment inside a message.
+type ContentPartKind string
+
+const (
+	ContentPartText  ContentPartKind = "text"
+	ContentPartImage ContentPartKind = "image"
+)
+
+// ContentPart is one ordered text or image segment. Tool results and user
+// messages both normalize to this inner shape; protocol wrappers differ only
+// outside it.
+type ContentPart struct {
+	Kind ContentPartKind
+	// Text is the segment body for a text part.
+	Text string
+	// ImageSeed is the canonical identity (pixel hash for inline images or a
+	// durable ref/opaque seed). Width/Height/EncodedLen feed image token billing.
+	ImageSeed       string
+	ImageWidth      int
+	ImageHeight     int
+	ImageEncodedLen int
+	ImageMediaType  string
+}
+
 // CoreMessage is one protocol-independent message.
 type CoreMessage struct {
 	ID          string             `json:"id"`
@@ -55,6 +79,9 @@ type CoreMessage struct {
 	// header parse.
 	ImageWidth  int `json:"-"`
 	ImageHeight int `json:"-"`
+	// ContentParts, when non-empty, is the ordered text/image sequence that
+	// identity hashing and token accounting must walk part by part.
+	ContentParts []ContentPart `json:"-"`
 
 	MediaRefs          []string `json:"-"`
 	MediaSeeds         []string `json:"-"`

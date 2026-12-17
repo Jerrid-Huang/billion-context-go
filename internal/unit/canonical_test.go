@@ -128,4 +128,40 @@ func TestImageHandleMatchesImagePartDigest(t *testing.T) {
 	canonicalSame(t, "image digest", canonicalIDs(t, image), canonicalIDs(t, omitted))
 }
 
+func TestUserAndToolContentSegmentsShareOrderedHash(t *testing.T) {
+	wireIndex := 1
+	user := []core.CoreMessage{
+		{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("hello"), RenderHints: core.RenderHints{WireIndex: &wireIndex}},
+		{ID: "img", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("[image]"), ImagePart: true, MediaSeeds: []string{"sha256:abc"}, RenderHints: core.RenderHints{WireIndex: &wireIndex}},
+		{ID: "u2", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("world"), RenderHints: core.RenderHints{WireIndex: &wireIndex}},
+	}
+	tool := []core.CoreMessage{{
+		ID: "res", Role: core.RoleTool, ContentType: core.ContentToolResult,
+		ContentParts: []core.ContentPart{
+			{Kind: core.ContentPartText, Text: "hello"},
+			{Kind: core.ContentPartImage, ImageSeed: "sha256:abc"},
+			{Kind: core.ContentPartText, Text: "world"},
+		},
+	}}
+	if got, want := hashContentSegments(tool), hashContentSegments(user); len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("tool segments = %v, user segments = %v", got, want)
+	}
+	table, err := BuildTable(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if table.Len() != 1 {
+		t.Fatalf("interleaved user content units = %d, want 1", table.Len())
+	}
+	ordered := hashContentSegments([]core.CoreMessage{tool[0]})
+	reordered := []core.CoreMessage{{ID: "res", Role: core.RoleTool, ContentType: core.ContentToolResult, ContentParts: []core.ContentPart{
+		{Kind: core.ContentPartImage, ImageSeed: "sha256:abc"},
+		{Kind: core.ContentPartText, Text: "hello"},
+		{Kind: core.ContentPartText, Text: "world"},
+	}}}
+	if got := hashContentSegments(reordered); len(got) == len(ordered) && got[0] == ordered[0] && got[1] == ordered[1] && got[2] == ordered[2] {
+		t.Fatal("reordering image and text kept the same hash")
+	}
+}
+
 func unitStr(value string) *string { return &value }

@@ -586,6 +586,7 @@ func AnthropicToCore(body *AnthropicRequestBody) Flat {
 				text := toolResultText(tr.Content)
 				name, named := toolNames[tr.ToolUseID]
 				msg := newBiliMessage(core.RoleTool, core.ContentToolResult, text)
+				msg.ContentParts = anthropicToolResultParts(tr.Content)
 				callID := tr.ToolUseID
 				msg.ToolCallID = &callID
 				if named {
@@ -1130,6 +1131,47 @@ func toolResultText(c AnthropicContent) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// anthropicToolResultParts keeps the nested tool_result content as the same
+// ordered text/image segment model used for user content. Unknown block types
+// return nil so the legacy flattened/raw handling remains the fallback.
+func anthropicToolResultParts(c AnthropicContent) []core.ContentPart {
+	if c.IsString() || len(c.Blocks) == 0 {
+		return nil
+	}
+	parts := make([]core.ContentPart, 0, len(c.Blocks))
+	for _, block := range c.Blocks {
+		switch block.Type {
+		case "text":
+			if block.TextBlock == nil {
+				return nil
+			}
+			if block.TextBlock.Text != "" {
+				parts = append(parts, wire.TextContentPart(block.TextBlock.Text))
+			}
+		case "image":
+			if block.ImageBlock == nil {
+				return nil
+			}
+			source := imageSource(block.ImageBlock.Source)
+			if mediaType, data, ok := imageMediaSidecar(source); ok {
+				parts = append(parts, wire.ImageContentPartFromBase64(data, mediaType))
+				continue
+			}
+			if source.kind == "url" && source.hasURL && source.url != "" {
+				parts = append(parts, wire.ImageContentPartFromSeed(source.url, source.mediaType))
+				continue
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return parts
 }
 
 func contentHasImageBlocks(c AnthropicContent) bool {

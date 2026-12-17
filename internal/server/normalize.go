@@ -21,6 +21,18 @@ func countMessageTokens(message core.CoreMessage) int {
 // parsed: rendered text, thinking and any inline image. The result is cached
 // once per unit and never recomputed during later re-renders.
 func unitMessageTokens(message core.CoreMessage, billing string, imageCap int) int {
+	if len(message.ContentParts) > 0 {
+		tokens := 0
+		for _, part := range message.ContentParts {
+			switch part.Kind {
+			case core.ContentPartText:
+				tokens += tokenize.CachedCountTokens(part.Text)
+			case core.ContentPartImage:
+				tokens += imgtokens.ImagePartCost(part.ImageWidth, part.ImageHeight, part.ImageEncodedLen, billing, imageCap)
+			}
+		}
+		return tokens
+	}
 	tokens := countMessageTokens(message)
 	if message.ImageBase64 != "" {
 		tokens += imgtokens.ImageCost(message.ImageBase64, message.ImageWidth, message.ImageHeight, billing, imageCap)

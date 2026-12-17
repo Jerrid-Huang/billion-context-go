@@ -52,6 +52,21 @@ func TestUnitTokensCacheInlineImageCost(t *testing.T) {
 	}
 }
 
+func TestUnitMessageTokensSumsContentParts(t *testing.T) {
+	message := core.CoreMessage{
+		Role: core.RoleTool, ContentType: core.ContentToolResult,
+		ContentParts: []core.ContentPart{
+			{Kind: core.ContentPartText, Text: "hello"},
+			{Kind: core.ContentPartImage, ImageWidth: 100, ImageHeight: 100, ImageEncodedLen: 1234},
+			{Kind: core.ContentPartText, Text: "world"},
+		},
+	}
+	want := tokenize.CachedCountTokens("hello") + imgtokens.ImagePartCost(100, 100, 1234, imgtokens.BillingPixels, 0) + tokenize.CachedCountTokens("world")
+	if got := unitMessageTokens(message, imgtokens.BillingPixels, 0); got != want {
+		t.Fatalf("content-part tokens = %d, want %d", got, want)
+	}
+}
+
 func TestFlatTurnCountsVisibleBlocksAndFixedTokens(t *testing.T) {
 	messages := testTurnMessages()
 	table, err := unit.BuildTable(messages)

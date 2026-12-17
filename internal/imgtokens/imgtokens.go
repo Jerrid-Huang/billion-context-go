@@ -98,6 +98,22 @@ func ImageCost(b64 string, width, height int, billing string, configuredCap int)
 	return base64ImageCost(b64, mode, configuredCap)
 }
 
+// ImagePartCost estimates one ordered content-part image without re-decoding
+// it. Width/height/encodedLen come from the pixel-hash pass.
+func ImagePartCost(width, height, encodedLen int, billing string, configuredCap int) int {
+	mode := ResolveBilling(billing)
+	if mode == BillingPixels {
+		if width > 0 && height > 0 {
+			return applyCap(PixelTileEstimate(width, height), configuredCap)
+		}
+		return applyCap(RemoteImageTokens, configuredCap)
+	}
+	if encodedLen > 0 {
+		return applyCap((encodedLen+3)/4, configuredCap)
+	}
+	return applyCap(RemoteImageTokens, configuredCap)
+}
+
 // imageDimsFromB64 is DecodeImageDims over raw bytes, so the request walkers
 // never copy a payload just to read its header.
 func imageDimsFromB64(b64 []byte) (int, int, bool) {
