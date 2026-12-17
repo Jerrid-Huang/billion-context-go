@@ -115,7 +115,7 @@ func (s *flatSession) renderLocked() error {
 	if s.store == nil {
 		return fmt.Errorf("flat session: no ledger store")
 	}
-	ledger := flatledger.New(s.store.snapshot())
+	ledger := flatledger.New(ledgerBlocksForTable(s.store.snapshot(), s.table))
 	view, err := buildFlatViewCleanTable(s.source, ledger, s.numbering, s.table, s.unitTokens)
 	if err != nil {
 		return err

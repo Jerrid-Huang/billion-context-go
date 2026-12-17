@@ -291,6 +291,10 @@ func hashContentType(ct core.MessageContentType) core.MessageContentType {
 type Table struct {
 	// IDs is one unit.Hash per unit, in source order of the unit heads.
 	IDs []string
+	// LegacyIDs holds the pre-content-part identity of each unit. It is only
+	// used to keep already-persisted ledger rows matchable after the hash
+	// format change; new rows always use IDs.
+	LegacyIDs []string
 	// UnitOf is parallel to the source messages: the unit each one belongs to.
 	UnitOf []int
 	// sources is parallel to IDs: the source message indexes, in order.
@@ -313,9 +317,10 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 		return Table{}, err
 	}
 	table := Table{
-		IDs:     make([]string, len(units)),
-		UnitOf:  make([]int, len(messages)),
-		sources: sources,
+		IDs:       make([]string, len(units)),
+		LegacyIDs: make([]string, len(units)),
+		UnitOf:    make([]int, len(messages)),
+		sources:   sources,
 	}
 	for i := range table.UnitOf {
 		table.UnitOf[i] = -1
@@ -326,6 +331,7 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 			msgs = append(msgs, messages[at])
 		}
 		table.IDs[unit] = hashUnit(units[unit], msgs)
+		table.LegacyIDs[unit] = legacyHashUnit(units[unit])
 		for _, at := range sources[unit] {
 			table.UnitOf[at] = unit
 		}
@@ -425,6 +431,41 @@ func hashUnit(u Unit, source []core.CoreMessage) string {
 			source = u.Messages()
 		}
 		writeContentSegments(h, source)
+	}
+	return "u_" + hex.EncodeToString(h.Sum(nil))
+}
+
+// legacyHashUnit reproduces the identity hash used before content-part
+// hashing. Persisted ledger rows still store these hashes, so the server uses
+// this map to translate them to the current identity namespace at render time.
+func legacyHashUnit(u Unit) string {
+	h := sha256.New()
+	switch u.Kind {
+	case KindTool:
+		io.WriteString(h, deref(u.Call.ToolName))
+		io.WriteString(h, canonicalArgsOf(u.Call))
+		if u.Result != nil {
+			h.Write([]byte{1})
+			io.WriteString(h, canonicalToolResultText(*u.Result))
+			for _, seed := range mediaSeeds(*u.Result) {
+				io.WriteString(h, seed)
+			}
+		} else {
+			h.Write([]byte{0})
+		}
+		for _, seed := range mediaSeeds(u.Call) {
+			io.WriteString(h, seed)
+		}
+	default:
+		io.WriteString(h, string(hashContentType(u.Message.ContentType)))
+		if u.Message.ContentType == core.ContentToolResult {
+			io.WriteString(h, canonicalToolResultText(u.Message))
+		} else {
+			io.WriteString(h, unitText(u.Message))
+		}
+		for _, seed := range mediaSeeds(u.Message) {
+			io.WriteString(h, seed)
+		}
 	}
 	return "u_" + hex.EncodeToString(h.Sum(nil))
 }
