@@ -88,6 +88,57 @@ func TestBlankAssistantTextDoesNotChangeUnitIdentity(t *testing.T) {
 	}
 }
 
+func TestSystemReminderWrapperMatchesSystemMessage(t *testing.T) {
+	base := []core.CoreMessage{
+		{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("u")},
+		{ID: "a1", Role: core.RoleAssistant, ContentType: core.ContentText, Text: unitStr("answer")},
+		{ID: "u2", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("next")},
+	}
+	withSystem := []core.CoreMessage{
+		base[0],
+		{ID: "s1", Role: core.RoleSystem, ContentType: core.ContentText, Text: unitStr("mid-history note")},
+		base[1], base[2],
+	}
+	withReminder := []core.CoreMessage{
+		base[0],
+		{ID: "r1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("<system-reminder>\nmid-history note\n</system-reminder>")},
+		base[1], base[2],
+	}
+	canonicalSame(t, "system reminder wrapper", canonicalIDs(t, withSystem), canonicalIDs(t, withReminder))
+	if !isSystemReminderMessage(withReminder[1]) {
+		t.Fatal("reminder wrapper was not recognized")
+	}
+	literary := core.CoreMessage{Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("please discuss <system-reminder> in prose")}
+	if isSystemReminderMessage(literary) {
+		t.Fatal("ordinary prose mentioning the tag was treated as a reminder")
+	}
+}
+
+func TestEmptyToolResultSentinelMatchesEmptyAndMissing(t *testing.T) {
+	makeConversation := func(result *string, parts []core.ContentPart) []core.CoreMessage {
+		args := `{"cmd":"echo a"}`
+		id := "call1"
+		name := "bash"
+		msgs := []core.CoreMessage{
+			{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("u")},
+			{ID: "call", Role: core.RoleAssistant, ContentType: core.ContentToolCall, Text: &args, ToolName: &name, ToolCallID: &id},
+		}
+		if result != nil || parts != nil {
+			msgs = append(msgs, core.CoreMessage{ID: "res", Role: core.RoleTool, ContentType: core.ContentToolResult, Text: result, ToolCallID: &id, ContentParts: parts})
+		}
+		return append(msgs, core.CoreMessage{ID: "u2", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("v")})
+	}
+	empty := ""
+	base := canonicalIDs(t, makeConversation(&empty, nil))
+	canonicalSame(t, "missing result", base, canonicalIDs(t, makeConversation(nil, nil)))
+	for _, sentinel := range []string{"(no tool output)", "(no output)", "(no tool result)", "No result provided", "(see attached image)"} {
+		value := sentinel
+		canonicalSame(t, sentinel, base, canonicalIDs(t, makeConversation(&value, nil)))
+	}
+	parts := []core.ContentPart{{Kind: core.ContentPartText, Text: "(no tool output)"}}
+	canonicalSame(t, "sentinel content part", base, canonicalIDs(t, makeConversation(nil, parts)))
+}
+
 func TestSystemAndDeveloperSourcesAreTransparent(t *testing.T) {
 	base := []core.CoreMessage{
 		{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("u")},

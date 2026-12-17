@@ -64,7 +64,57 @@ type transparentSource struct {
 }
 
 func isTransparent(m core.CoreMessage) bool {
-	return m.ContentType == core.ContentReasoning || m.Role == core.RoleSystem || m.OriginalRole == "developer" || isBlankAssistantText(m)
+	return m.ContentType == core.ContentReasoning || m.Role == core.RoleSystem || m.OriginalRole == "developer" || isBlankAssistantText(m) || isSystemReminderMessage(m)
+}
+
+// isSystemReminderMessage recognizes a mid-history system message that the
+// pi-ai OpenAI-completions path rewrote into a role:user <system-reminder>
+// wrapper. The DeepSeek Messages path keeps the same update as role:system,
+// which is already transparent; treating the wrapper as transparent too keeps
+// the unit sequence stable across the protocol switch. The whole message must
+// be one or more reminder blocks, so ordinary user prose mentioning the tag is
+// not affected.
+func isSystemReminderMessage(m core.CoreMessage) bool {
+	if m.Role != core.RoleUser || m.ContentType != core.ContentText {
+		return false
+	}
+	if m.ImagePart || m.HasImage || m.ImageBase64 != "" || len(m.MediaSeeds) > 0 || len(m.MediaRefs) > 0 {
+		return false
+	}
+	if len(m.ContentParts) == 0 {
+		return isSystemReminderText(m.TextBody())
+	}
+	var b strings.Builder
+	for _, part := range m.ContentParts {
+		if part.Kind == core.ContentPartImage {
+			return false
+		}
+		if part.Kind == core.ContentPartText {
+			b.WriteString(part.Text)
+		}
+	}
+	return isSystemReminderText(b.String())
+}
+
+func isSystemReminderText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	for {
+		if !strings.HasPrefix(trimmed, "<system-reminder>") {
+			return false
+		}
+		rest := trimmed[len("<system-reminder>"):]
+		end := strings.Index(rest, "</system-reminder>")
+		if end < 0 {
+			return false
+		}
+		trimmed = strings.TrimSpace(rest[end+len("</system-reminder>"):])
+		if trimmed == "" {
+			return true
+		}
+	}
 }
 
 // isBlankAssistantText recognizes a whitespace-only assistant text message.
@@ -140,11 +190,6 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 			}
 			callResult[id] = at
 			resultAt[at] = id
-		}
-	}
-	for id := range callAt {
-		if _, ok := callResult[id]; !ok {
-			return nil, nil, fmt.Errorf("tool call %q has no result", id)
 		}
 	}
 	units := make([]Unit, 0, len(messages))
@@ -323,6 +368,11 @@ type Table struct {
 	// used to keep already-persisted ledger rows matchable after the hash
 	// format change; new rows always use IDs.
 	LegacyIDs []string
+	// DroppedLegacyIDs are identities that old persisted block sequences may
+	// contain for messages that are transparent in the current canonical form
+	// (for example a pi-ai <system-reminder> user wrapper). The server removes
+	// those hashes when translating legacy blocks.
+	DroppedLegacyIDs []string
 	// UnitOf is parallel to the source messages: the unit each one belongs to.
 	UnitOf []int
 	// sources is parallel to IDs: the source message indexes, in order.
@@ -353,6 +403,15 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 	for i := range table.UnitOf {
 		table.UnitOf[i] = -1
 	}
+	for _, message := range messages {
+		if !isSystemReminderMessage(message) {
+			continue
+		}
+		old := legacyHashUnit(Unit{Kind: KindMessage, Message: message})
+		if old != "" {
+			table.DroppedLegacyIDs = append(table.DroppedLegacyIDs, old)
+		}
+	}
 	for unit := range units {
 		msgs := make([]core.CoreMessage, 0, len(sources[unit]))
 		for _, at := range sources[unit] {
@@ -380,6 +439,9 @@ type contentSegment struct {
 
 func messageContentSegments(m core.CoreMessage) []contentSegment {
 	if len(m.ContentParts) > 0 {
+		if m.ContentType == core.ContentToolResult && isPlaceholderToolResult(m) {
+			return nil
+		}
 		out := make([]contentSegment, 0, len(m.ContentParts))
 		for _, part := range m.ContentParts {
 			switch part.Kind {
@@ -446,7 +508,9 @@ func hashUnit(u Unit, source []core.CoreMessage) string {
 			h.Write([]byte{1})
 			writeContentSegments(h, []core.CoreMessage{*u.Result})
 		} else {
-			h.Write([]byte{0})
+			// A missing result and a synthetic empty result are the same
+			// identity; pi-ai inserts "No result provided" for orphan calls.
+			h.Write([]byte{1})
 		}
 		for _, segment := range messageContentSegments(u.Call) {
 			if segment.image {
@@ -537,6 +601,9 @@ func mediaSeeds(m core.CoreMessage) []string {
 var imageDigestRE = regexp.MustCompile(`sha256:[0-9a-f]{8,}`)
 
 func canonicalToolResultText(m core.CoreMessage) string {
+	if isPlaceholderToolResult(m) {
+		return ""
+	}
 	text := m.TextBody()
 	trimmed := strings.TrimSpace(text)
 	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
@@ -551,6 +618,37 @@ func canonicalToolResultText(m core.CoreMessage) string {
 		}
 	}
 	return unitText(m)
+}
+
+// isPlaceholderToolResult recognizes the synthetic empty-result strings some
+// wire adapters insert, so an empty tool result hashes the same regardless of
+// which protocol rendered it. Real content and media are never collapsed.
+func isPlaceholderToolResult(m core.CoreMessage) bool {
+	if m.ImagePart || m.HasImage || m.ImageBase64 != "" || len(m.MediaSeeds) > 0 || len(m.MediaRefs) > 0 {
+		return false
+	}
+	if len(m.ContentParts) == 0 {
+		return isPlaceholderToolResultText(m.TextBody())
+	}
+	var b strings.Builder
+	for _, part := range m.ContentParts {
+		if part.Kind == core.ContentPartImage {
+			return false
+		}
+		if part.Kind == core.ContentPartText {
+			b.WriteString(part.Text)
+		}
+	}
+	return isPlaceholderToolResultText(b.String())
+}
+
+func isPlaceholderToolResultText(text string) bool {
+	switch strings.TrimSpace(text) {
+	case "(no tool output)", "(no output)", "(no tool result)", "No result provided", "(see attached image)":
+		return true
+	default:
+		return false
+	}
 }
 
 func flattenResultValue(value any) (string, bool) {

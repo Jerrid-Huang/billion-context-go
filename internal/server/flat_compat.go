@@ -30,23 +30,37 @@ func ledgerBlocksForTable(blocks []flatledger.Block, table unit.Table) []flatled
 			mapping[oldID] = newID
 		}
 	}
-	if len(mapping) == 0 {
+	drop := make(map[flatledger.Hash]bool, len(table.DroppedLegacyIDs))
+	for _, id := range table.DroppedLegacyIDs {
+		if hash, ok := flatledger.FromIdentity(id); ok {
+			drop[hash] = true
+		}
+	}
+	if len(mapping) == 0 && len(drop) == 0 {
 		return blocks
 	}
 	out := make([]flatledger.Block, len(blocks))
 	changedAny := false
 	for i, block := range blocks {
 		oldBlockID := block.ID()
-		units := append([]flatledger.Hash(nil), block.Units...)
+		units := make([]flatledger.Hash, 0, len(block.Units))
 		changed := false
-		for j := range units {
-			if mapped, ok := mapping[units[j]]; ok {
-				units[j] = mapped
+		for _, current := range block.Units {
+			if drop[current] {
 				changed = true
+				continue
 			}
+			if mapped, ok := mapping[current]; ok {
+				units = append(units, mapped)
+				changed = true
+				continue
+			}
+			units = append(units, current)
 		}
 		last := block.LastID
-		if mapped, ok := mapping[last]; ok {
+		if drop[last] {
+			changed = true
+		} else if mapped, ok := mapping[last]; ok {
 			last = mapped
 			changed = true
 		}
