@@ -64,7 +64,34 @@ type transparentSource struct {
 }
 
 func isTransparent(m core.CoreMessage) bool {
-	return m.ContentType == core.ContentReasoning || m.Role == core.RoleSystem || m.OriginalRole == "developer"
+	return m.ContentType == core.ContentReasoning || m.Role == core.RoleSystem || m.OriginalRole == "developer" || isBlankAssistantText(m)
+}
+
+// isBlankAssistantText recognizes a whitespace-only assistant text message.
+// Some wire adapters emit a "\n\n" text part around a thinking/tool turn while
+// others omit it. It carries no identity, so treating it as transparent keeps
+// the unit sequence stable across protocol switches; the original source stays
+// attached to its neighbouring unit for rendering.
+func isBlankAssistantText(m core.CoreMessage) bool {
+	if m.Role != core.RoleAssistant || m.ContentType != core.ContentText {
+		return false
+	}
+	if m.ImagePart || m.HasImage || m.ImageBase64 != "" || len(m.MediaSeeds) > 0 || len(m.MediaRefs) > 0 {
+		return false
+	}
+	for _, part := range m.ContentParts {
+		if part.Kind == core.ContentPartImage {
+			return false
+		}
+		if part.Kind == core.ContentPartText && canonicalText(part.Text) != "" {
+			return false
+		}
+	}
+	return canonicalText(m.TextBody()) == ""
+}
+
+func attachmentIsReasoning(m core.CoreMessage) bool {
+	return m.ContentType == core.ContentReasoning || isBlankAssistantText(m)
 }
 
 func splitTransparent(pending []transparentSource) (reasoning, system []int) {
@@ -152,8 +179,9 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 			continue
 		}
 		if isTransparent(m) {
-			pending = append(pending, transparentSource{at: at, reasoning: m.ContentType == core.ContentReasoning})
-			if m.ContentType == core.ContentReasoning {
+			reasoningLike := attachmentIsReasoning(m)
+			pending = append(pending, transparentSource{at: at, reasoning: reasoningLike})
+			if reasoningLike {
 				segmentHadNonSystem = true
 			} else {
 				segmentHadSystem = true

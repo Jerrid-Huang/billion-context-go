@@ -67,6 +67,27 @@ func TestReasoningOnlyAndEmptySegmentsUseSamePlaceholder(t *testing.T) {
 	canonicalSame(t, "reasoning-only segment", with, without)
 }
 
+func TestBlankAssistantTextDoesNotChangeUnitIdentity(t *testing.T) {
+	base := []core.CoreMessage{
+		{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("u")},
+		{ID: "a1", Role: core.RoleAssistant, ContentType: core.ContentText, Text: unitStr("answer")},
+		{ID: "u2", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("next")},
+	}
+	withBlank := []core.CoreMessage{
+		base[0],
+		{ID: "blank", Role: core.RoleAssistant, ContentType: core.ContentText, Text: unitStr("\n\n")},
+		base[1], base[2],
+	}
+	canonicalSame(t, "blank assistant text", canonicalIDs(t, base), canonicalIDs(t, withBlank))
+	table, err := BuildTable(withBlank)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if table.UnitOf[1] != table.UnitOf[2] {
+		t.Fatalf("blank text was not attached to the following assistant unit: %v", table.UnitOf)
+	}
+}
+
 func TestSystemAndDeveloperSourcesAreTransparent(t *testing.T) {
 	base := []core.CoreMessage{
 		{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("u")},
