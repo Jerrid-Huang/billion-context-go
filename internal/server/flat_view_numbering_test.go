@@ -20,6 +20,8 @@ func TestFlatViewNumbersMatchEventsNotVisibleBlocks(t *testing.T) {
 		numberingTextMessage("m2", "two"),
 		numberingTextMessage("m3", "three"),
 	}
+	messages[1].Role = core.RoleAssistant
+	messages[2].Role = core.RoleUser
 	table, err := unit.BuildTable(messages)
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +57,8 @@ func TestFlatViewDeadParentShowsChildMatchNumber(t *testing.T) {
 		numberingTextMessage("m2", "two"),
 		numberingTextMessage("m3", "three"),
 	}
+	messages[1].Role = core.RoleAssistant
+	messages[2].Role = core.RoleUser
 	table, err := unit.BuildTable(messages)
 	if err != nil {
 		t.Fatal(err)

@@ -8,7 +8,7 @@ import (
 
 func reasoningTestPtr(s string) *string { return &s }
 
-func TestReasoningIsItsOwnUnit(t *testing.T) {
+func TestReasoningAttachesToNextToolUnit(t *testing.T) {
 	messages := []core.CoreMessage{
 		{ID: "reason", Role: core.RoleAssistant, ContentType: core.ContentReasoning, Text: reasoningTestPtr("think")},
 		{ID: "call-a", Role: core.RoleAssistant, ContentType: core.ContentToolCall, Text: reasoningTestPtr("{}"), ToolName: reasoningTestPtr("bash"), ToolCallID: reasoningTestPtr("a")},
@@ -20,13 +20,13 @@ func TestReasoningIsItsOwnUnit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(units) != 3 {
-		t.Fatalf("got %d units, want reasoning + two tool units", len(units))
+	if len(units) != 2 {
+		t.Fatalf("got %d units, want two tool units", len(units))
 	}
-	if units[0].Kind != KindMessage || units[0].Message.ContentType != core.ContentReasoning {
-		t.Fatalf("first unit is not the reasoning unit: %#v", units[0])
+	if units[0].Kind != KindTool {
+		t.Fatalf("first unit is not the first tool unit: %#v", units[0])
 	}
-	wantSources := [][]int{{0}, {1, 3}, {2, 4}}
+	wantSources := [][]int{{0, 1, 3}, {2, 4}}
 	for i, want := range wantSources {
 		got := sources[i]
 		if len(got) != len(want) {

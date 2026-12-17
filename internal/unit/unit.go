@@ -5,6 +5,7 @@ package unit
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"regexp"
@@ -57,56 +58,216 @@ func Build(messages []core.CoreMessage) ([]Unit, error) {
 	return units, err
 }
 
-// buildUnits is Build plus the source message indexes of every unit. The
-// indexes are kept next to the unit because a tool unit's halves need not be
-// adjacent: parallel calls in one assistant message are separate units, so the
-// stream can be call A, call B, result A, result B while unit A owns {0,2} and
-// unit B owns {1,3}.
-func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
-	units := make([]Unit, 0, len(messages))
-	sources := make([][]int, 0, len(messages))
-	pending := make(map[string]int)
-	for at, m := range messages {
-		switch m.ContentType {
-		case core.ContentReasoning:
-			// Reasoning is its own unit: thinking must never be bundled with the
-			// tool call that follows it. Wire encoders add an empty thinking
-			// placeholder to a tool unit when the original turn had reasoning, so a
-			// tool unit stays valid even after its reasoning unit is folded away.
-			units = append(units, Unit{Kind: KindMessage, Message: m})
-			sources = append(sources, []int{at})
-		case core.ContentToolCall:
-			id := deref(m.ToolCallID)
-			if id != "" {
-				if _, dup := pending[id]; dup {
-					return nil, nil, fmt.Errorf("duplicate tool call id %q", id)
-				}
-			}
-			units = append(units, Unit{Kind: KindTool, Call: m})
-			sources = append(sources, []int{at})
-			if id != "" {
-				pending[id] = len(units) - 1
-			}
-		case core.ContentToolResult:
-			id := deref(m.ToolCallID)
-			idx, ok := pending[id]
-			if !ok {
-				return nil, nil, fmt.Errorf("orphan tool result %q", id)
-			}
-			if units[idx].Result != nil {
-				return nil, nil, fmt.Errorf("duplicate tool result %q", id)
-			}
-			copy := m
-			units[idx].Result = &copy
-			sources[idx] = append(sources[idx], at)
-			delete(pending, id)
-		default:
-			units = append(units, Unit{Kind: KindMessage, Message: m})
-			sources = append(sources, []int{at})
+type transparentSource struct {
+	at        int
+	reasoning bool
+}
+
+func isTransparent(m core.CoreMessage) bool {
+	return m.ContentType == core.ContentReasoning || m.Role == core.RoleSystem || m.OriginalRole == "developer"
+}
+
+func splitTransparent(pending []transparentSource) (reasoning, system []int) {
+	for _, source := range pending {
+		if source.reasoning {
+			reasoning = append(reasoning, source.at)
+		} else {
+			system = append(system, source.at)
 		}
 	}
-	for id := range pending {
-		return nil, nil, fmt.Errorf("tool call %q has no result", id)
+	return reasoning, system
+}
+
+func placeholderUnit() Unit {
+	empty := ""
+	return Unit{Kind: KindMessage, Message: core.CoreMessage{
+		ID:          "unit_placeholder",
+		Role:        core.RoleAssistant,
+		ContentType: core.ContentText,
+		Text:        &empty,
+	}}
+}
+
+// buildUnits is Build plus the source message indexes of every unit. The
+// indexes are kept next to the unit because a tool unit's halves need not be
+// adjacent and transparent sources (reasoning/thinking and system/developer
+// messages) ride with the neighbouring identity unit without affecting it.
+func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
+	callAt := make(map[string]int)
+	callResult := make(map[string]int)
+	resultAt := make(map[int]string)
+	for at, m := range messages {
+		id := deref(m.ToolCallID)
+		if id == "" {
+			continue
+		}
+		switch m.ContentType {
+		case core.ContentToolCall:
+			if _, dup := callAt[id]; dup {
+				return nil, nil, fmt.Errorf("duplicate tool call id %q", id)
+			}
+			callAt[id] = at
+		case core.ContentToolResult:
+			if _, dup := callResult[id]; dup {
+				return nil, nil, fmt.Errorf("duplicate tool result %q", id)
+			}
+			callResult[id] = at
+			resultAt[at] = id
+		}
+	}
+	for id := range callAt {
+		if _, ok := callResult[id]; !ok {
+			return nil, nil, fmt.Errorf("tool call %q has no result", id)
+		}
+	}
+	units := make([]Unit, 0, len(messages))
+	sources := make([][]int, 0, len(messages))
+	var pending []transparentSource
+	lastAssistantSide := -1
+	lastAssistantText := -1
+	segmentStarted := false
+	segmentHadSystem := false
+	segmentHadNonSystem := false
+	addPlaceholder := func(reasoning []int) {
+		units = append(units, placeholderUnit())
+		sources = append(sources, append([]int(nil), reasoning...))
+	}
+	appendToUnit := func(unit int, indexes ...int) {
+		sources[unit] = append(sources[unit], indexes...)
+	}
+	flushBoundary := func() []int {
+		reasoning, system := splitTransparent(pending)
+		pending = nil
+		if len(reasoning) > 0 && lastAssistantSide >= 0 {
+			appendToUnit(lastAssistantSide, reasoning...)
+		} else if len(reasoning) > 0 {
+			addPlaceholder(reasoning)
+		} else if lastAssistantSide < 0 && segmentStarted && !segmentHadSystem && !segmentHadNonSystem {
+			addPlaceholder(nil)
+		}
+		return system
+	}
+	for at, m := range messages {
+		if _, paired := resultAt[at]; paired {
+			continue
+		}
+		if isTransparent(m) {
+			pending = append(pending, transparentSource{at: at, reasoning: m.ContentType == core.ContentReasoning})
+			if m.ContentType == core.ContentReasoning {
+				segmentHadNonSystem = true
+			} else {
+				segmentHadSystem = true
+			}
+			continue
+		}
+		switch m.ContentType {
+		case core.ContentToolCall:
+			id := deref(m.ToolCallID)
+			src := make([]int, 0, len(pending)+2)
+			for _, source := range pending {
+				src = append(src, source.at)
+			}
+			pending = nil
+			src = append(src, at)
+			var result *core.CoreMessage
+			if id != "" {
+				if resultIndex, ok := callResult[id]; ok {
+					src = append(src, resultIndex)
+					copy := messages[resultIndex]
+					result = &copy
+				}
+			}
+			units = append(units, Unit{Kind: KindTool, Call: m, Result: result})
+			sources = append(sources, src)
+			lastAssistantSide = len(units) - 1
+			lastAssistantText = -1
+			segmentHadNonSystem = true
+		case core.ContentToolResult:
+			system := flushBoundary()
+			src := append(system, at)
+			units = append(units, Unit{Kind: KindMessage, Message: m})
+			sources = append(sources, src)
+			lastAssistantSide = -1
+			lastAssistantText = -1
+			segmentStarted = true
+			segmentHadSystem = false
+			segmentHadNonSystem = false
+		default:
+			if m.Role == core.RoleUser {
+				if m.ContentType == core.ContentText && lastAssistantSide < 0 && len(units) > 0 {
+					prev := len(units) - 1
+					pm := units[prev].Message
+					if units[prev].Kind == KindMessage && pm.Role == core.RoleUser && pm.ContentType == core.ContentText &&
+						pm.WireIndex != nil && m.WireIndex != nil && *pm.WireIndex == *m.WireIndex {
+						for _, source := range pending {
+							appendToUnit(prev, source.at)
+						}
+						pending = nil
+						appendToUnit(prev, at)
+						merged := pm.TextBody() + m.TextBody()
+						units[prev].Message.Text = &merged
+						lastAssistantText = -1
+						continue
+					}
+				}
+				system := flushBoundary()
+				units = append(units, Unit{Kind: KindMessage, Message: m})
+				sources = append(sources, append(system, at))
+				lastAssistantSide = -1
+				lastAssistantText = -1
+				segmentStarted = true
+				segmentHadSystem = false
+				segmentHadNonSystem = false
+				continue
+			}
+			if m.Role == core.RoleAssistant && m.ContentType == core.ContentText && lastAssistantText >= 0 {
+				for _, source := range pending {
+					appendToUnit(lastAssistantText, source.at)
+				}
+				pending = nil
+				appendToUnit(lastAssistantText, at)
+				merged := units[lastAssistantText].Message.TextBody() + m.TextBody()
+				units[lastAssistantText].Message.Text = &merged
+				lastAssistantSide = lastAssistantText
+				segmentHadNonSystem = true
+				continue
+			}
+			src := make([]int, 0, len(pending)+1)
+			for _, source := range pending {
+				src = append(src, source.at)
+			}
+			pending = nil
+			src = append(src, at)
+			units = append(units, Unit{Kind: KindMessage, Message: m})
+			sources = append(sources, src)
+			lastAssistantSide = len(units) - 1
+			if m.Role == core.RoleAssistant && m.ContentType == core.ContentText {
+				lastAssistantText = lastAssistantSide
+			} else {
+				lastAssistantText = -1
+			}
+			segmentHadNonSystem = true
+		}
+	}
+	if len(pending) > 0 {
+		reasoning, system := splitTransparent(pending)
+		if len(reasoning) > 0 {
+			if lastAssistantSide >= 0 {
+				appendToUnit(lastAssistantSide, reasoning...)
+			} else {
+				addPlaceholder(reasoning)
+			}
+		}
+		if len(system) > 0 {
+			if lastAssistantSide >= 0 {
+				appendToUnit(lastAssistantSide, system...)
+			} else if len(units) > 0 {
+				appendToUnit(len(units)-1, system...)
+			} else {
+				units = append(units, placeholderUnit())
+				sources = append(sources, append([]int(nil), system...))
+			}
+		}
 	}
 	return units, sources, nil
 }
@@ -191,7 +352,6 @@ func (u Unit) hash(normalize func(string) string) string {
 	h := sha256.New()
 	switch u.Kind {
 	case KindTool:
-		io.WriteString(h, string(u.Call.Role))
 		io.WriteString(h, deref(u.Call.ToolName))
 		io.WriteString(h, canonicalArgsOf(u.Call))
 		// The error flags are protocol metadata, not content: an Anthropic
@@ -200,7 +360,7 @@ func (u Unit) hash(normalize func(string) string) string {
 		// the client switches wire protocols.
 		if u.Result != nil {
 			h.Write([]byte{1})
-			io.WriteString(h, normalize(u.Result.TextBody()))
+			io.WriteString(h, canonicalToolResultText(*u.Result))
 			for _, seed := range mediaSeeds(*u.Result) {
 				io.WriteString(h, seed)
 			}
@@ -211,9 +371,12 @@ func (u Unit) hash(normalize func(string) string) string {
 			io.WriteString(h, seed)
 		}
 	default:
-		io.WriteString(h, string(u.Message.Role))
 		io.WriteString(h, string(hashContentType(u.Message.ContentType)))
-		io.WriteString(h, normalize(u.Message.TextBody()))
+		if u.Message.ContentType == core.ContentToolResult {
+			io.WriteString(h, canonicalToolResultText(u.Message))
+		} else {
+			io.WriteString(h, unitText(u.Message))
+		}
 		for _, seed := range mediaSeeds(u.Message) {
 			io.WriteString(h, seed)
 		}
@@ -228,14 +391,85 @@ func canonicalArgsOf(m core.CoreMessage) string {
 	return wire.CanonicalToolArgs(m.TextBody())
 }
 
+func unitText(m core.CoreMessage) string {
+	text := m.TextBody()
+	if m.ImagePart && len(mediaSeeds(m)) > 0 {
+		return ""
+	}
+	if len(mediaSeeds(m)) > 0 && len(imageHandleRE.FindAllStringSubmatch(text, -1)) > 0 {
+		return ""
+	}
+	return looseText(text)
+}
+
 func mediaSeeds(m core.CoreMessage) []string {
 	if len(m.MediaSeeds) > 0 {
 		return m.MediaSeeds
 	}
+	seeds := make([]string, 0, 2)
 	if m.ImageBase64 != "" {
-		return []string{m.ImageBase64}
+		if seed := wire.MediaSeedOfBase64(m.ImageBase64); seed != "" {
+			seeds = append(seeds, seed)
+		}
+	} else {
+		seeds = append(seeds, m.MediaRefs...)
 	}
-	return m.MediaRefs
+	if len(seeds) == 0 && strings.Contains(m.TextBody(), "sha256:") {
+		seeds = append(seeds, imageDigestRE.FindAllString(m.TextBody(), -1)...)
+	}
+	return seeds
+}
+
+var imageDigestRE = regexp.MustCompile(`sha256:[0-9a-f]{8,}`)
+
+func canonicalToolResultText(m core.CoreMessage) string {
+	text := m.TextBody()
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		var value any
+		decoder := json.NewDecoder(strings.NewReader(trimmed))
+		decoder.UseNumber()
+		if err := decoder.Decode(&value); err == nil {
+			if flattened, ok := flattenResultValue(value); ok {
+				return looseText(flattened)
+			}
+			return looseText(wire.CanonicalToolArgs(trimmed))
+		}
+	}
+	return unitText(m)
+}
+
+func flattenResultValue(value any) (string, bool) {
+	switch typed := value.(type) {
+	case string:
+		return typed, true
+	case []any:
+		parts := make([]string, 0, len(typed))
+		for _, item := range typed {
+			part, ok := flattenResultValue(item)
+			if !ok {
+				return "", false
+			}
+			parts = append(parts, part)
+		}
+		return strings.Join(parts, ""), true
+	case map[string]any:
+		if len(typed) == 1 {
+			for _, key := range []string{"output", "result", "content", "text"} {
+				if inner, ok := typed[key]; ok {
+					if flattened, ok := flattenResultValue(inner); ok {
+						return flattened, true
+					}
+				}
+			}
+		}
+		if kind, ok := typed["type"].(string); ok && (kind == "text" || kind == "input_text" || kind == "output_text") {
+			if text, ok := typed["text"].(string); ok {
+				return text, true
+			}
+		}
+	}
+	return "", false
 }
 
 func normalizeText(text string) string {

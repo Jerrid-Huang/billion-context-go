@@ -640,7 +640,7 @@ func AnthropicToCore(body *AnthropicRequestBody) Flat {
 				msg.ID = clusters.next(wire.MessageIdentity(msg))
 				flat.Msgs = append(flat.Msgs, msg)
 			case "redacted_thinking":
-				msg := newBiliMessage(core.MessageRole(m.Role), core.ContentText, CanonicalRedactedThinkingText)
+				msg := newBiliMessage(core.RoleAssistant, core.ContentReasoning, CanonicalRedactedThinkingText)
 				msg.RawAnthropicBlock = append(jsonkit.RawMessage(nil), b.Raw...)
 				wire.AddMediaSeed(&msg, string(b.Raw))
 				msg.ID = clusters.next(wire.MessageIdentity(msg))
@@ -776,6 +776,12 @@ func CoreToAnthropic(messages []BiliMessage, cacheControls map[string]jsonkit.Ra
 			}
 			currentBlocks = append(currentBlocks, AnthropicBlock{Type: "tool_result", ToolResultBlock: tr})
 		case core.ContentReasoning:
+			if len(m.RawAnthropicBlock) > 0 {
+				// redacted_thinking/encrypted thinking carries opaque bytes, so keep
+				// the original block instead of rendering its marker as plain thinking.
+				currentBlocks = append(currentBlocks, blockFromRaw(m.RawAnthropicBlock))
+				break
+			}
 			thinkingBlock := AnthropicBlock{Type: "thinking", ThinkingBlock: &AnthropicThinking{
 				Type:      "thinking",
 				Thinking:  m.TextBody(),
