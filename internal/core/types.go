@@ -50,6 +50,11 @@ type CoreMessage struct {
 	ToolIsError    bool   `json:"toolIsError,omitempty"`
 	ImageMediaType string `json:"imageMediaType,omitempty"`
 	ImageBase64    string `json:"imageBase64,omitempty"`
+	// ImageWidth/ImageHeight are filled from the same decoded pixels used for
+	// the media identity hash, so image token estimation needs no second image
+	// header parse.
+	ImageWidth  int `json:"-"`
+	ImageHeight int `json:"-"`
 
 	MediaRefs          []string `json:"-"`
 	MediaSeeds         []string `json:"-"`

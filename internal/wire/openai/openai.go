@@ -744,7 +744,6 @@ func OpenAIToCore(body *OpenAIRequestBody) Flat {
 					if parsed {
 						msg.ImageMediaType = mediaType
 						msg.ImageBase64 = base64
-						wire.AddMediaSeed(&msg, wire.MediaSeedOfBase64(base64))
 					}
 					msg.ID = clusters.next(wire.MessageIdentity(msg))
 					msgs = append(msgs, msg)
@@ -1282,7 +1281,12 @@ func noteOpenAIImageURL(msg *BiliMessage, url string) {
 		return
 	}
 	if _, base64, ok := parseDataURL(url); ok {
-		wire.AddMediaSeed(msg, base64)
+		facts := wire.ImageFactsOfBase64(base64)
+		if facts.Seed != "" {
+			wire.AddMediaSeed(msg, facts.Seed)
+		}
+		msg.ImageWidth = facts.Width
+		msg.ImageHeight = facts.Height
 		return
 	}
 	if wire.IsInlineDataURL(url) {

@@ -23,7 +23,7 @@ func countMessageTokens(message core.CoreMessage) int {
 func unitMessageTokens(message core.CoreMessage, billing string, imageCap int) int {
 	tokens := countMessageTokens(message)
 	if message.ImageBase64 != "" {
-		tokens += imgtokens.Base64ImageCost(message.ImageBase64, billing, imageCap)
+		tokens += imgtokens.ImageCost(message.ImageBase64, message.ImageWidth, message.ImageHeight, billing, imageCap)
 	}
 	return tokens
 }

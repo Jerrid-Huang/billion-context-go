@@ -74,39 +74,50 @@ func AddMediaRef(msg *core.CoreMessage, ref string) {
 // for identity hashing. It is protocol-free: wire codecs call it while
 // projecting, and MessageIdentity hashes the resulting sequence.
 //
-// MediaSeedOfBase64 returns the content identity of an inline image payload:
-// decode the image to canonical NRGBA pixels and hash those pixels, so a
-// lossless container/encoding change does not invalidate the identity. The
-// decoded pixels are used only for this hash and are then discarded. Payloads
-// that are not decodable images keep the previous decoded-byte hash fallback.
-func MediaSeedOfBase64(data string) string {
+// ImageFacts is what one decode pass yields for an inline image: the canonical
+// pixel identity and the dimensions needed for image-token estimation. The
+// decoded pixels themselves are discarded after the pass.
+type ImageFacts struct {
+	Seed   string
+	Width  int
+	Height int
+}
+
+// ImageFactsOfBase64 returns the content identity and dimensions of an inline
+// image payload. The image is decoded to canonical NRGBA pixels once: the same
+// traversal hashes the pixels and records their width/height. Payloads that are
+// not decodable images keep the decoded-byte hash fallback and zero dimensions.
+func ImageFactsOfBase64(data string) ImageFacts {
 	if data == "" {
-		return ""
+		return ImageFacts{}
 	}
 	decoded, err := base64.StdEncoding.DecodeString(data)
 	if err != nil {
 		sum := sha256.Sum256([]byte(data))
-		return "sha256:" + hex.EncodeToString(sum[:])
+		return ImageFacts{Seed: "sha256:" + hex.EncodeToString(sum[:])}
 	}
-	if seed, ok := pixelMediaSeed(decoded); ok {
-		return seed
+	if seed, width, height, ok := pixelMediaSeed(decoded); ok {
+		return ImageFacts{Seed: seed, Width: width, Height: height}
 	}
 	sum := sha256.Sum256(decoded)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return ImageFacts{Seed: "sha256:" + hex.EncodeToString(sum[:])}
 }
+
+// MediaSeedOfBase64 is ImageFactsOfBase64's identity-only view.
+func MediaSeedOfBase64(data string) string { return ImageFactsOfBase64(data).Seed }
 
 // pixelMediaSeed decodes an image and hashes its canonical NRGBA pixels. The
 // hash includes dimensions so differently shaped images cannot collide. Only
 // this hash is kept; the decoded image is not reused or re-encoded anywhere.
-func pixelMediaSeed(data []byte) (string, bool) {
+func pixelMediaSeed(data []byte) (string, int, int, bool) {
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return "", false
+		return "", 0, 0, false
 	}
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
-		return "", false
+		return "", 0, 0, false
 	}
 	normalized := image.NewNRGBA(image.Rect(0, 0, w, h))
 	draw.Draw(normalized, normalized.Bounds(), img, bounds.Min, draw.Src)
@@ -117,7 +128,7 @@ func pixelMediaSeed(data []byte) (string, bool) {
 	binary.BigEndian.PutUint32(dims[4:8], uint32(h))
 	digest.Write(dims[:])
 	digest.Write(normalized.Pix)
-	return "sha256:" + hex.EncodeToString(digest.Sum(nil)), true
+	return "sha256:" + hex.EncodeToString(digest.Sum(nil)), w, h, true
 }
 func AddMediaSeed(msg *core.CoreMessage, seed string) {
 	if msg == nil || seed == "" {

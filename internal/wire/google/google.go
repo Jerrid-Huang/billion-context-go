@@ -1257,7 +1257,12 @@ func GoogleToCore(body *GoogleRequestBody) GoogleFlat {
 				msg.ImageBase64 = data
 				msg.RawGoogleParts = []jsonkit.RawMessage{marshalPartRaw(part)}
 				wire.MarkMedia(&msg)
-				wire.AddMediaSeed(&msg, wire.MediaSeedOfBase64(data))
+				facts := wire.ImageFactsOfBase64(data)
+				if facts.Seed != "" {
+					wire.AddMediaSeed(&msg, facts.Seed)
+				}
+				msg.ImageWidth = facts.Width
+				msg.ImageHeight = facts.Height
 				msg.ID = clusters.next(wire.MessageIdentity(msg))
 				msgs = append(msgs, msg)
 				continue

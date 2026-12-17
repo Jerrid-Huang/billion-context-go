@@ -84,6 +84,20 @@ func Base64ImageCost(b64, billing string, configuredCap int) int {
 	return base64ImageCost(b64, ResolveBilling(billing), configuredCap)
 }
 
+// ImageCost uses dimensions already obtained from the image decode/hash pass
+// when available, avoiding a second image-header parse. It falls back to
+// Base64ImageCost for callers that only have the encoded payload.
+func ImageCost(b64 string, width, height int, billing string, configuredCap int) int {
+	mode := ResolveBilling(billing)
+	if mode == BillingPixels && width > 0 && height > 0 {
+		return applyCap(PixelTileEstimate(width, height), configuredCap)
+	}
+	if mode == BillingBytes {
+		return applyCap((len(b64)+3)/4, configuredCap)
+	}
+	return base64ImageCost(b64, mode, configuredCap)
+}
+
 // imageDimsFromB64 is DecodeImageDims over raw bytes, so the request walkers
 // never copy a payload just to read its header.
 func imageDimsFromB64(b64 []byte) (int, int, bool) {
