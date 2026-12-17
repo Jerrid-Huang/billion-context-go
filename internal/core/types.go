@@ -123,27 +123,6 @@ func (m CoreMessage) TextOrEmpty() string {
 }
 
 // Config is the subset of compression settings the summary engine needs.
-type Config struct {
-	PreserveRecentMessages int `json:"preserveRecentMessages"`
-	PreserveRecentTokens   int `json:"preserveRecentTokens"`
-	ModelContextLimit      int `json:"modelContextLimit"`
-	// MinSummaryLength / MaxSummaryLength bound the characters of one fold's
-	// summary. A non-positive bound is unbounded.
-	MinSummaryLength int `json:"minSummaryLength"`
-	MaxSummaryLength int `json:"maxSummaryLength"`
-}
-
-// DefaultConfig returns the default preservation window and summary bounds.
-func DefaultConfig(modelContextLimit int) Config {
-	return Config{
-		PreserveRecentMessages: 3,
-		PreserveRecentTokens:   5000,
-		ModelContextLimit:      modelContextLimit,
-		MinSummaryLength:       50,
-		MaxSummaryLength:       20000,
-	}
-}
-
 // CompressRangeSpec is one range the model asked to fold.
 type CompressRangeSpec struct {
 	StartRef string  `json:"startRef"`

@@ -210,7 +210,7 @@ func (s *Server) biliFixedTokens(source []core.CoreMessage, protocol, mode strin
 // third result reports whether the call was handled here. It is the single-call
 // entry point (non-loop callers and tests); the upstream loop uses
 // applyFlatCalls, which resolves a whole round against one view snapshot.
-func (s *Server) executeFlatTool(session *flatSession, contextLimit int, lane string, call acpCall) (string, bool, bool) {
+func (s *Server) executeFlatTool(session *flatSession, lane string, call acpCall) (string, bool, bool) {
 	switch call.Name {
 	case "compress", "decompress", "delete", "search_context":
 	default:
@@ -237,6 +237,16 @@ func (s *Server) executeFlatTool(session *flatSession, contextLimit int, lane st
 		parts = append(parts, "rejected "+outcome.Failure)
 	}
 	return strings.Join(parts, "\n"), outcome.Failure != "" && !outcome.Committed, true
+}
+
+// executeTurnTool runs one intercepted ACP call against the turn's flat view.
+func (s *Server) executeTurnTool(call acpCall, turn *preparedTurn) (string, bool) {
+	if turn != nil && turn.Flat != nil {
+		if text, failed, handled := s.executeFlatTool(turn.Flat, turn.Lane, call); handled {
+			return text, failed
+		}
+	}
+	return "unknown ACP tool: " + call.Name, true
 }
 
 // flatToolOutcome reports one intercepted call. The ledger change itself is

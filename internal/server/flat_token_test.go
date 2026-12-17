@@ -95,7 +95,6 @@ func TestFlatTurnCountsVisibleBlocksAndFixedTokens(t *testing.T) {
 func TestBiliFixedTokensIncludeStandingPromptAndTools(t *testing.T) {
 	no := false
 	s, err := New(Options{
-		Config:                    core.DefaultConfig(0),
 		Logf:                      func(string, ...any) {},
 		ContextUsage:              &no,
 		AsyncEmergencyCompression: &no,

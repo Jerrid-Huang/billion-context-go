@@ -32,10 +32,9 @@ type retainedTurn struct {
 	// session is a private copy of the request's view. The parsed strings of a
 	// request alias the pooled client-body buffer, which the next request
 	// overwrites, so a view that outlives its request must own its text.
-	session      *flatSession
-	contextLimit int
-	lane         string
-	expires      time.Time
+	session *flatSession
+	lane    string
+	expires time.Time
 }
 
 // retainTurn publishes the prepared turn for the ACP endpoint when agent mode is
@@ -59,7 +58,7 @@ func (s *Server) retainTurn(turn *preparedTurn) {
 	if session == nil {
 		return
 	}
-	s.retained[turn.Scope] = &retainedTurn{session: session, contextLimit: turn.ContextLimit, lane: turn.Lane, expires: now.Add(s.agentRetention())}
+	s.retained[turn.Scope] = &retainedTurn{session: session, lane: turn.Lane, expires: now.Add(s.agentRetention())}
 }
 
 // touchRetained re-arms the window once the response is done: the clock starts
@@ -184,7 +183,7 @@ func (s *Server) servePluginTool(w http.ResponseWriter, r *http.Request) {
 		call.Input = jsonkit.RawMessage("{}")
 	}
 	appendixStart := entry.session.appendixLen()
-	text, failed, handled := s.executeFlatTool(entry.session, entry.contextLimit, entry.lane, call)
+	text, failed, handled := s.executeFlatTool(entry.session, entry.lane, call)
 	if !handled {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unknown tool " + jsonString(tool)})
 		return

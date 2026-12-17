@@ -11,6 +11,10 @@ import (
 	"billioncontext/internal/summary"
 )
 
+func kbImage(n int) int {
+	return (n + 512) / 1024
+}
+
 // decompressImageRef restores an image payload by mNNNNN ref. Unlike the
 // decompress text path it writes bytes to a host file; the model can then open
 // that file with the read tool. "list" enumerates every restorable image.

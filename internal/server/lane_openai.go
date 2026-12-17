@@ -174,16 +174,14 @@ func (l *openAILane) Fold(r *http.Request, turn *preparedTurn, failedChars int) 
 }
 
 // Replay appends a tool round to the degraded (non-flat) view, exactly as the
-// old lane loop did: the assistant echo, one tool/function message per call and
-// any image carrier, then a fresh head keeps the tail.
+// old lane loop did: the assistant echo, one tool/function message per call,
+// then a fresh head keeps the tail.
 func (l *openAILane) Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn, bool, error) {
 	message := l.last.Choices[0].Message
 	results := make([]string, 0, len(calls))
-	images := make([]*toolImage, 0, len(calls))
 	for _, call := range calls {
-		text, _, image := l.s.executeTurnTool(call, turn)
+		text, _ := l.s.executeTurnTool(call, turn)
 		results = append(results, text)
-		images = append(images, image)
 	}
 	l.messages = append(l.messages, openAIAssistantEcho(message))
 	if len(message.ToolCalls) > 0 {
@@ -208,11 +206,6 @@ func (l *openAILane) Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn,
 			Name:    message.FunctionCall.Name,
 			Content: openAIStringContent(text),
 		})
-	}
-	for i, image := range images {
-		if image != nil && i < len(results) {
-			l.messages = append(l.messages, openAIImageCarrier(results[i], image))
-		}
 	}
 	l.messages, l.headLen, turn = l.s.rerenderOpenAIWithTail(turn, l.system, l.messages, l.headLen)
 	return turn, true, nil

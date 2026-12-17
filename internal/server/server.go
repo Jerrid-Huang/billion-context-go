@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"billioncontext/internal/acp"
-	"billioncontext/internal/core"
 	"billioncontext/internal/flatledger"
 	"billioncontext/internal/imgtokens"
 	"billioncontext/internal/marker"
@@ -38,21 +37,13 @@ type StatsStore interface {
 
 // Options configures a Server.
 type Options struct {
-	Config            core.Config
-	ModelContextLimit int
-	// ModelContextLimitSet marks ModelContextLimit as an explicit operator
-	// window. Without it the per-model table decides (config.LookupContextLimit).
-	ModelContextLimitSet bool
-	Client               *http.Client
-	Logf                 func(format string, args ...any)
-	Logs                 *LogBuffer
-	MaxRounds            int
-	ImageBilling         string
-	ImageTokenCap        int
-	MessageTimestamps    *bool
-	// OutputHeadroomMaxPct caps the outbound-budget reservation taken out of
-	// the context window (compress.outputHeadroomMaxPct, default 0.25).
-	OutputHeadroomMaxPct float64
+	Client            *http.Client
+	Logf              func(format string, args ...any)
+	Logs              *LogBuffer
+	MaxRounds         int
+	ImageBilling      string
+	ImageTokenCap     int
+	MessageTimestamps *bool
 	// AsyncEmergencyCompression answers an upstream context-overflow (or 429)
 	// immediately and compacts the transcript in the background. Nil means on;
 	// the test helper turns it off so synchronous overflow tests stay valid.
@@ -84,7 +75,6 @@ type Options struct {
 // Server is the shared compression pipeline. Wire packages only extract
 // messages from a request and render the compressed result back.
 type Server struct {
-	config                   core.Config
 	client                   *http.Client
 	logf                     func(format string, args ...any)
 	logs                     *LogBuffer
@@ -141,7 +131,6 @@ type Server struct {
 
 // New validates opts and builds a Server.
 func New(opts Options) (*Server, error) {
-	config := opts.Config
 	client := opts.Client
 	if client == nil {
 		client = http.DefaultClient
@@ -208,7 +197,6 @@ func New(opts Options) (*Server, error) {
 	}
 	server := &Server{
 		settingsPath:             opts.SettingsPath,
-		config:                   config,
 		client:                   client,
 		logf:                     logf,
 		logs:                     opts.Logs,

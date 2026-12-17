@@ -208,15 +208,12 @@ func (l *responsesLane) Fold(r *http.Request, turn *preparedTurn, failedChars in
 func (l *responsesLane) Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn, bool, error) {
 	results := make([]toolResult, 0, len(calls))
 	for _, call := range calls {
-		text, isError, image := l.s.executeTurnTool(call, turn)
-		results = append(results, toolResult{id: call.ID, text: text, isError: isError, image: image})
+		text, isError := l.s.executeTurnTool(call, turn)
+		results = append(results, toolResult{id: call.ID, text: text, isError: isError})
 	}
 	l.items = append(l.items, l.last.Output...)
 	for _, result := range results {
 		l.items = append(l.items, responsesFunctionCallOutput(result))
-		if result.image != nil {
-			l.items = append(l.items, responsesImageCarrier(result.id, result.text, result.image))
-		}
 	}
 	return turn, true, nil
 }

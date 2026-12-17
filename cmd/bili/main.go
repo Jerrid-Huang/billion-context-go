@@ -85,10 +85,6 @@ func start(args []string) error {
 	if err != nil {
 		return err
 	}
-	kernelConfig, err := config.KernelConfig(runtime.ModelContextLimit, runtime.CompressOverrides())
-	if err != nil {
-		return fmt.Errorf("config: %w", err)
-	}
 	logs := server.NewLogBuffer(0)
 	logf := func(format string, args ...any) {
 		line := fmt.Sprintf(format, args...)
@@ -117,23 +113,19 @@ func start(args []string) error {
 		return fmt.Errorf("load stats: %w", err)
 	}
 	messages, err := server.New(server.Options{
-		Config:               kernelConfig,
-		ModelContextLimit:    runtime.ModelContextLimit,
-		ModelContextLimitSet: runtime.ModelContextLimitSet,
-		Logf:                 logf,
-		Logs:                 logs,
-		ImageBilling:         runtime.ImageBilling,
-		ImageTokenCap:        runtime.ImageTokenCap,
-		MessageTimestamps:    &runtime.MessageTimestamps,
-		OutputHeadroomMaxPct: runtime.OutputHeadroomMaxPct,
-		AgentMode:            runtime.AgentMode,
-		AgentRetention:       time.Duration(retentionMS) * time.Millisecond,
-		ContextTarget:        userSettings.ContextTarget,
-		SettingsPath:         settingsPath,
-		Stats:                stats,
-		StatsStore:           store,
-		FlatBlocks:           flatBlocks,
-		FlatStore:            store,
+		Logf:              logf,
+		Logs:              logs,
+		ImageBilling:      runtime.ImageBilling,
+		ImageTokenCap:     runtime.ImageTokenCap,
+		MessageTimestamps: &runtime.MessageTimestamps,
+		AgentMode:         runtime.AgentMode,
+		AgentRetention:    time.Duration(retentionMS) * time.Millisecond,
+		ContextTarget:     userSettings.ContextTarget,
+		SettingsPath:      settingsPath,
+		Stats:             stats,
+		StatsStore:        store,
+		FlatBlocks:        flatBlocks,
+		FlatStore:         store,
 	})
 	if err != nil {
 		return err

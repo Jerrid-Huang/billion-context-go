@@ -47,7 +47,6 @@ type toolResult struct {
 	id      string
 	text    string
 	isError bool
-	image   *toolImage
 }
 
 type usageInfo struct {
@@ -134,38 +133,6 @@ func assistantWireMessage(message upstreamMessage) anthropic.AnthropicWireMessag
 		blocks = append(blocks, raw)
 	}
 	return rawWireMessage("assistant", blocks)
-}
-
-func toolResultWireMessage(results []toolResult) anthropic.AnthropicWireMessage {
-	blocks := make([]jsonkit.RawMessage, 0, len(results))
-	for _, result := range results {
-		content := make([]any, 0, 2)
-		content = append(content, map[string]any{"type": "text", "text": result.text})
-		if result.image != nil {
-			content = append(content, map[string]any{
-				"type": "image",
-				"source": map[string]string{
-					"type":       "base64",
-					"media_type": result.image.MediaType,
-					"data":       result.image.Base64,
-				},
-			})
-		}
-		block := map[string]any{
-			"type":        "tool_result",
-			"tool_use_id": result.id,
-			"content":     content,
-		}
-		if result.isError {
-			block["is_error"] = true
-		}
-		raw, err := jsonkit.Marshal(block)
-		if err != nil {
-			continue
-		}
-		blocks = append(blocks, raw)
-	}
-	return rawWireMessage("user", blocks)
 }
 
 func userTextWireMessage(text string) anthropic.AnthropicWireMessage {

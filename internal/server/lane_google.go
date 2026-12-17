@@ -143,11 +143,8 @@ func (l *googleLane) Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn,
 	}
 	parts := make([]google.GooglePart, 0, len(calls))
 	for _, call := range calls {
-		text, _, image := l.s.executeTurnTool(call, turn)
+		text, _ := l.s.executeTurnTool(call, turn)
 		parts = append(parts, googleFunctionResponsePart(call.Name, text))
-		if image != nil {
-			parts = append(parts, googleImagePart(image))
-		}
 	}
 	l.contents = append(l.contents, google.GoogleContent{
 		Role:         googleStrPtr("user"),

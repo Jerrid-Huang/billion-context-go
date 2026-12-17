@@ -19,7 +19,7 @@ var retiredACPToolNames = map[string]bool{
 	"acp_status":              true,
 	"acp_cache":               true,
 	"acp_retrieve":            true,
-	readOriginalImageToolName: true,
+	"acp_read_original_image": true,
 	"absorb":                  true,
 	"acp_rule":                true,
 	"acp_retire":              true,
@@ -30,10 +30,6 @@ var retiredACPToolNames = map[string]bool{
 // isRetiredACPToolName reports a proxy-owned name this build no longer serves.
 func isRetiredACPToolName(name string) bool {
 	return retiredACPToolNames[name]
-}
-
-func isAcpProxyCall(name string) bool {
-	return isAcpToolName(name) || isImageProxyTool(name)
 }
 
 // SystemBoundaryNote frames the handoff from the proxy's own rules to the
