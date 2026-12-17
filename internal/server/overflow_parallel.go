@@ -18,7 +18,7 @@ const (
 	overflowParallelProbes = 4
 	// overflowParallelProbeTimeout caps one chunk probe. Without it a stalled
 	// upstream call blocks the whole batch, because the batch is committed at once.
-	overflowParallelProbeTimeout = 3 * time.Minute
+	overflowParallelProbeTimeout = 15 * time.Minute
 )
 
 // overflowWindow is one disjoint slice of the compressible prefix that can be
