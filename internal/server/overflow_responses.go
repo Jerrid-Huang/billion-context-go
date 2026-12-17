@@ -22,7 +22,7 @@ func (s *Server) renderResponsesItems(turn *preparedTurn, projection responses.R
 		}
 		items = append(items, raw)
 	}
-	for _, item := range responses.CoreToResponses(s.rescaleOutboundLane(turn.Messages, turn.Source, turn.Lane), projection.CustomToolCallIDs) {
+	for _, item := range responses.CoreToResponses(turn.Messages, projection.CustomToolCallIDs) {
 		raw, err := jsonkit.Marshal(item)
 		if err != nil {
 			return nil, err

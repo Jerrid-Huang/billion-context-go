@@ -1,9 +1,13 @@
 package wire
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"image"
+	"image/color"
+	"image/png"
 	"testing"
 )
 
@@ -23,5 +27,38 @@ func TestMediaSeedOfBase64IsContentAddressed(t *testing.T) {
 	}
 	if MediaSeedOfBase64("not base64!!") == "" {
 		t.Fatal("undecodable payloads still need a stable seed")
+	}
+}
+
+func TestMediaSeedOfBase64HashesDecodedPixels(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			c := color.NRGBA{R: uint8(x * 4), G: uint8(y * 4), B: uint8((x + y) * 2), A: 255}
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var fast, best bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&fast, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&png.Encoder{CompressionLevel: png.BestCompression}).Encode(&best, img); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(fast.Bytes(), best.Bytes()) {
+		t.Fatal("expected the two PNG encodings to differ")
+	}
+	seedFast := MediaSeedOfBase64(base64.StdEncoding.EncodeToString(fast.Bytes()))
+	seedBest := MediaSeedOfBase64(base64.StdEncoding.EncodeToString(best.Bytes()))
+	if seedFast != seedBest {
+		t.Fatalf("same pixels in different encodings changed identity: %s != %s", seedFast, seedBest)
+	}
+	img.SetNRGBA(0, 0, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+	var changed bytes.Buffer
+	if err := png.Encode(&changed, img); err != nil {
+		t.Fatal(err)
+	}
+	if got := MediaSeedOfBase64(base64.StdEncoding.EncodeToString(changed.Bytes())); got == seedFast {
+		t.Fatal("different pixels shared an image identity")
 	}
 }

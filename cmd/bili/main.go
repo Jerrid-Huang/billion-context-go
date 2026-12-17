@@ -122,8 +122,6 @@ func start(args []string) error {
 		ModelContextLimitSet: runtime.ModelContextLimitSet,
 		Logf:                 logf,
 		Logs:                 logs,
-		ImageRescale:         &runtime.ImageRescale,
-		ImageMaxDim:          runtime.ImageMaxDim,
 		ImageBilling:         runtime.ImageBilling,
 		ImageTokenCap:        runtime.ImageTokenCap,
 		MessageTimestamps:    &runtime.MessageTimestamps,

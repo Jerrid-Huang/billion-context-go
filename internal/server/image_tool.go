@@ -16,6 +16,11 @@ import (
 	"billioncontext/internal/summary"
 )
 
+// readOriginalImageToolName is the legacy escape hatch name. It is no longer
+// advertised or produced by the proxy, but it stays classified as a proxy tool
+// so a stale client call cannot leak upstream.
+const readOriginalImageToolName = "acp_read_original_image"
+
 // toolImage is an image returned by a proxy-local tool result. The lane that
 // executed the tool attaches it to the wire request as an ephemeral carrier;
 // it never becomes a stored conversation message.
@@ -24,14 +29,14 @@ type toolImage struct {
 	MediaType string
 }
 
-var readOriginalImageDescription = "Read the ORIGINAL full-resolution image of a message whose picture was downscaled before reaching you. Beside each shrunken image there is a [bili] note quoting its mNNNNN ref and both sizes \u2014 pass that ref here. The original bytes are returned as an image attached to this result. The original can be much larger than the downscaled copy, so call this only when you actually need full-resolution detail (small text, colors, pixel alignment); the downscaled version is enough for most work."
+var readOriginalImageDescription = "Read the ORIGINAL full-resolution image of a message. Pass its mNNNNN ref here; the untouched original bytes are returned as an image attached to this result."
 
 var readOriginalImageSchema = map[string]any{
 	"type": "object",
 	"properties": map[string]any{
 		"ref": map[string]any{
 			"type":        "string",
-			"description": "The mNNNNN message ref quoted in the [bili] downsample note beside the shrunken image.",
+			"description": "The mNNNNN message ref of the image.",
 		},
 	},
 	"required": []string{"ref"},
@@ -124,7 +129,7 @@ func (s *Server) readOriginalImage(call acpCall, source, messages []core.CoreMes
 	}
 	digest := sha256.Sum256(decoded)
 	width, height := imageDimensions(decoded)
-	text := fmt.Sprintf("Original image for %s restored (%dx%d, %dKB, %s). Billion original image receipt v1 sha256=%s. The original bytes are attached to this tool result; the conversation still keeps the downscaled copy in place.",
+	text := fmt.Sprintf("Original image for %s restored (%dx%d, %dKB, %s). Billion original image receipt v1 sha256=%s. The original bytes are attached to this tool result.",
 		ref, width, height, kbImage(len(decoded)), message.ImageMediaType, hex.EncodeToString(digest[:]))
 	return text, false, &toolImage{Base64: message.ImageBase64, MediaType: message.ImageMediaType}
 }

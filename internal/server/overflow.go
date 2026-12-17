@@ -184,7 +184,6 @@ func (s *Server) buildOpenAIProbe(rawBody map[string]jsonkit.RawMessage, turn *p
 		start = count
 	}
 	prefix := sanitizeProbeWindow(turn.Messages[start:count])
-	prefix = s.rescaleOutboundLane(prefix, turn.Source, turn.Lane)
 	messages := openai.HardenAssistantContent(openai.CoreToOpenAI(prefix))
 	systemParts := make([]string, 0, 2)
 	if turn.System != "" {
@@ -530,8 +529,7 @@ func (s *Server) applyFlatOverflowCall(ctx context.Context, turn *preparedTurn, 
 }
 
 func (s *Server) renderAnthropicMessages(turn *preparedTurn, cacheControls map[string]jsonkit.RawMessage) []anthropic.AnthropicWireMessage {
-	rescaled := s.rescaleOutboundLane(turn.Messages, turn.Source, turn.Lane)
-	return anthropic.CoreToAnthropic(rescaled, remapCacheControls(turn, cacheControls))
+	return anthropic.CoreToAnthropic(turn.Messages, remapCacheControls(turn, cacheControls))
 }
 
 func (s *Server) buildAnthropicProbe(rawBody map[string]jsonkit.RawMessage, turn *preparedTurn, start, count int, system jsonkit.RawMessage, cacheControls map[string]jsonkit.RawMessage, feedback string) ([]byte, error) {
@@ -545,7 +543,6 @@ func (s *Server) buildAnthropicProbe(rawBody map[string]jsonkit.RawMessage, turn
 		start = count
 	}
 	prefix := sanitizeProbeWindow(turn.Messages[start:count])
-	prefix = s.rescaleOutboundLane(prefix, turn.Source, turn.Lane)
 	messages := anthropic.CoreToAnthropic(prefix, remapCacheControls(turn, cacheControls))
 	instruction := openAIOverflowInstruction
 	if feedback != "" {

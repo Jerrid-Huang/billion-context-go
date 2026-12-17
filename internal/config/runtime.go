@@ -15,8 +15,6 @@ type Runtime struct {
 	// ModelContextLimitSet reports an explicit operator window (config file or
 	// env). When false the per-model table decides; see context_window.go.
 	ModelContextLimitSet bool
-	ImageRescale         bool
-	ImageMaxDim          int
 	ImageBilling         string
 	ImageTokenCap        int
 	// MessageTimestamps appends the tag time attribute (and the prompt's
@@ -121,13 +119,6 @@ func Resolve(flagPath string) (*Runtime, error) {
 		return nil, fmt.Errorf("mode %q: expected proxy or agent", mode)
 	}
 
-	r.ImageRescale = imageRescaleEnabled(os.Getenv("BILI_IMAGE_RESCALE"))
-	r.ImageMaxDim = 1600
-	if v := strings.TrimSpace(os.Getenv("BILI_IMAGE_RESCALE_MAX_DIM")); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 128 {
-			r.ImageMaxDim = parsed
-		}
-	}
 	return r, nil
 }
 
@@ -146,15 +137,6 @@ func (r *Runtime) CompressOverrides() []byte {
 		return nil
 	}
 	return raw
-}
-
-func imageRescaleEnabled(value string) bool {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "0", "false", "no", "off":
-		return false
-	default:
-		return true
-	}
 }
 
 func rawInt(raw map[string]any, key string) (int, bool) {

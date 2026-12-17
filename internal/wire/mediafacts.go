@@ -1,11 +1,21 @@
 package wire
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
+	"image"
+	"image/draw"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"regexp"
 	"strings"
+
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
 
 	"billioncontext/internal/core"
 )
@@ -63,11 +73,12 @@ func AddMediaRef(msg *core.CoreMessage, ref string) {
 // AddMediaSeed records one media payload (decoded bytes or a durable reference)
 // for identity hashing. It is protocol-free: wire codecs call it while
 // projecting, and MessageIdentity hashes the resulting sequence.
-// MediaSeedOfBase64 returns the content identity of an inline payload: the
-// sha256 of its decoded bytes. Every lane uses it, so the same image has the
-// same identity whichever agent sends it, and a re-encode changes the seed
-// exactly as the bytes changed. Computing it once at parse time also keeps the
-// unit hash from hashing megabytes of base64 on every request.
+//
+// MediaSeedOfBase64 returns the content identity of an inline image payload:
+// decode the image to canonical NRGBA pixels and hash those pixels, so a
+// lossless container/encoding change does not invalidate the identity. The
+// decoded pixels are used only for this hash and are then discarded. Payloads
+// that are not decodable images keep the previous decoded-byte hash fallback.
 func MediaSeedOfBase64(data string) string {
 	if data == "" {
 		return ""
@@ -77,8 +88,36 @@ func MediaSeedOfBase64(data string) string {
 		sum := sha256.Sum256([]byte(data))
 		return "sha256:" + hex.EncodeToString(sum[:])
 	}
+	if seed, ok := pixelMediaSeed(decoded); ok {
+		return seed
+	}
 	sum := sha256.Sum256(decoded)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// pixelMediaSeed decodes an image and hashes its canonical NRGBA pixels. The
+// hash includes dimensions so differently shaped images cannot collide. Only
+// this hash is kept; the decoded image is not reused or re-encoded anywhere.
+func pixelMediaSeed(data []byte) (string, bool) {
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return "", false
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return "", false
+	}
+	normalized := image.NewNRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(normalized, normalized.Bounds(), img, bounds.Min, draw.Src)
+	digest := sha256.New()
+	digest.Write([]byte("bili-image-pixels-v1\x00"))
+	var dims [8]byte
+	binary.BigEndian.PutUint32(dims[0:4], uint32(w))
+	binary.BigEndian.PutUint32(dims[4:8], uint32(h))
+	digest.Write(dims[:])
+	digest.Write(normalized.Pix)
+	return "sha256:" + hex.EncodeToString(digest.Sum(nil)), true
 }
 func AddMediaSeed(msg *core.CoreMessage, seed string) {
 	if msg == nil || seed == "" {

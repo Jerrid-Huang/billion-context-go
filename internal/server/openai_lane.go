@@ -146,7 +146,7 @@ func (s *Server) rerenderOpenAIHead(turn *preparedTurn, systemText string) ([]op
 		return nil, turn
 	}
 	fresh := s.refreshPreparedTurn(turn)
-	messages := openai.HardenAssistantContent(openai.CoreToOpenAI(s.rescaleOutboundLane(fresh.Messages, fresh.Source, fresh.Lane)))
+	messages := openai.HardenAssistantContent(openai.CoreToOpenAI(fresh.Messages))
 	systemParts := make([]string, 0, 2)
 	if fresh.System != "" {
 		systemParts = append(systemParts, fresh.System+SystemBoundaryNote)

@@ -19,7 +19,6 @@ import (
 	"billioncontext/internal/flatledger"
 	"billioncontext/internal/imgtokens"
 	"billioncontext/internal/marker"
-	"billioncontext/internal/media"
 	"billioncontext/internal/storage"
 	"billioncontext/internal/tokenize"
 	"billioncontext/internal/wire/anthropic"
@@ -48,8 +47,6 @@ type Options struct {
 	Logf                 func(format string, args ...any)
 	Logs                 *LogBuffer
 	MaxRounds            int
-	ImageRescale         *bool
-	ImageMaxDim          int
 	ImageBilling         string
 	ImageTokenCap        int
 	MessageTimestamps    *bool
@@ -97,7 +94,6 @@ type Server struct {
 	biliSystemBoundaryTokens int
 	biliToolsTokens          map[string]int
 	acpNames                 map[string]struct{}
-	images                   *media.Engine
 	imageBilling             string
 	imageTokenCap            int
 	upstreamHealth           *upstreamHealth
@@ -157,10 +153,6 @@ func New(opts Options) (*Server, error) {
 	maxRounds := opts.MaxRounds
 	if maxRounds <= 0 {
 		maxRounds = defaultMaxRounds
-	}
-	var images *media.Engine
-	if opts.ImageRescale == nil || *opts.ImageRescale {
-		images = media.NewEngine(opts.ImageMaxDim)
 	}
 	billing := strings.TrimSpace(opts.ImageBilling)
 	if billing == "" {
@@ -226,7 +218,6 @@ func New(opts Options) (*Server, error) {
 		biliSystemBoundaryTokens: tokenize.CachedCountTokens(static + "\n\n" + marker.GenerationBoundaryNote + SystemBoundaryNote),
 		biliToolsTokens:          biliToolsTokens,
 		acpNames:                 names,
-		images:                   images,
 		imageBilling:             billing,
 		imageTokenCap:            imageTokenCap,
 		upstreamHealth:           newUpstreamHealth(logf),

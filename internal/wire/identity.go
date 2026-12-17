@@ -93,7 +93,11 @@ func MessageIdentity(msg core.CoreMessage) string {
 	if len(seeds) == 0 {
 		switch {
 		case msg.ImageBase64 != "":
-			seeds = []string{msg.ImageBase64}
+			if seed := MediaSeedOfBase64(msg.ImageBase64); seed != "" {
+				seeds = []string{seed}
+			} else {
+				seeds = []string{msg.ImageBase64}
+			}
 		case len(msg.MediaRefs) > 0:
 			seeds = msg.MediaRefs
 		}

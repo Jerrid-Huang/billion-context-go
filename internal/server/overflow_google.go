@@ -35,7 +35,7 @@ func safeGooglePrefix(messages []core.CoreMessage, start, count, max int) int {
 }
 
 func (s *Server) renderGoogleContents(turn *preparedTurn, model string) []google.GoogleContent {
-	return google.CoreToGoogle(s.rescaleOutboundLane(turn.Messages, turn.Source, turn.Lane), model)
+	return google.CoreToGoogle(turn.Messages, model)
 }
 
 func googleProbeInstruction(feedback string) string {
