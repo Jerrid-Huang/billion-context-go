@@ -9,6 +9,7 @@ import (
 	"billioncontext/internal/core"
 	"billioncontext/internal/flatledger"
 	"billioncontext/internal/marker"
+	"billioncontext/internal/tokenize"
 )
 
 // flatCompressBlock turns a visible element range (inclusive) into a ledger row.
@@ -24,7 +25,6 @@ func flatCompressBlock(view flatView, firstElement, lastElement int, summaryText
 		return flatledger.Block{}, fmt.Errorf("range includes the newest visible element; fold consumed history, never the current turn")
 	}
 	hashes := append([]flatledger.Hash{}, view.Elements[firstElement:lastElement+1]...)
-	loose := append([]flatledger.Hash{}, view.Loose[firstElement:lastElement+1]...)
 	last := hashes[len(hashes)-1]
 	if owner, ok := view.Ledger.LastIDOwner(last); ok {
 		return flatledger.Block{}, fmt.Errorf("the last unit of this range already ends %s; fold a range that ends elsewhere", flatBlockLabel(view, owner))
@@ -33,9 +33,7 @@ func flatCompressBlock(view flatView, firstElement, lastElement int, summaryText
 	if summaryText == "" {
 		return flatledger.Block{}, fmt.Errorf("the summary is empty; every fold needs a self-contained summary")
 	}
-	// The row records the loose identity beside the exact one, so a later request
-	// that renders this range differently still folds it.
-	return flatledger.NewBlock(hashes[:len(hashes)-1], last, loose[:len(loose)-1], loose[len(loose)-1], summaryText, len([]byte(summaryText))/4+1), nil
+	return flatledger.NewBlock(hashes[:len(hashes)-1], last, summaryText, tokenize.CachedCountTokens(summaryText)), nil
 }
 
 // flatBlockLabel names a block the way this view does (bN), falling back to a
@@ -56,25 +54,15 @@ func flatRangeTokens(view flatView, firstElement, lastElement int) int {
 		return 0
 	}
 	total := 0
-	for i := range view.Messages {
-		element := view.ElementAt[i]
-		if element < firstElement || element > lastElement {
-			continue
-		}
-		if view.UnitOf[i] >= 0 {
-			total += countMessageTokens(view.Messages[i])
-			continue
-		}
-		if block, ok := view.Ledger.Lookup(view.Elements[element]); ok {
-			total += block.SummaryTokens
-		}
+	for i := firstElement; i <= lastElement && i < len(view.ElementTokens); i++ {
+		total += view.ElementTokens[i]
 	}
 	return total
 }
 
 // flatDecompressSection renders the bN appendix for one downstream round: the
 // exact source units the block covers, in order. The ledger is never touched.
-func flatDecompressSection(view flatView, number int) ([]core.CoreMessage, error) {
+func flatDecompressSection(view flatView, number int) ([]core.CoreMessage, int, error) {
 	for _, entry := range view.Blocks {
 		if entry.Number != number {
 			continue
@@ -93,9 +81,15 @@ func flatDecompressSection(view flatView, number int) ([]core.CoreMessage, error
 		for _, at := range indexes {
 			out = append(out, view.Clean[at])
 		}
-		return out, nil
+		tokens := 0
+		for _, unitIndex := range entry.Units {
+			if unitIndex >= 0 && unitIndex < len(view.UnitTokens) {
+				tokens += view.UnitTokens[unitIndex]
+			}
+		}
+		return out, tokens, nil
 	}
-	return nil, fmt.Errorf("b%d is not a visible block in this round", number)
+	return nil, 0, fmt.Errorf("b%d is not a visible block in this round", number)
 }
 
 // flatVisibleBlock resolves a visible block number in one view.

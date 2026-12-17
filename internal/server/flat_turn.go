@@ -16,35 +16,22 @@ import (
 // prepareFlatTurn builds the wire view from the unit-hash ledger. The session
 // (and therefore the m/b numbering) is reused for every refresh of the same
 // downstream request; a request whose source changed gets a new one.
-func (s *Server) prepareFlatTurn(scope, lane string, contextLimit int, messages []core.CoreMessage, tokenCount int) *preparedTurn {
+func (s *Server) prepareFlatTurn(scope, lane string, messages []core.CoreMessage) *preparedTurn {
 	if s.flatStore == nil {
 		return nil
 	}
 	clean := messages
-	session, err := newFlatSession(clean, s.flatStore)
+	session, err := newFlatSession(clean, s.flatStore, s.imageBilling, s.imageTokenCap)
 	if err != nil {
 		s.logf("[flat] session scope=%s err=%v", scope, err)
-		return s.flatDegradedTurn(scope, lane, contextLimit, clean, tokenCount)
+		return s.flatDegradedTurn(scope, lane, clean)
 	}
-	sourceTokens := 0
-	for _, message := range clean {
-		sourceTokens += countMessageTokens(message)
-	}
-	overhead := tokenCount - sourceTokens
-	if overhead < 0 {
-		overhead = 0
-	}
-	turn := s.flatTurnFromSession(scope, lane, contextLimit, clean, overhead, session, nil)
+	turn := s.flatTurnFromSession(scope, lane, clean, 0, session, nil)
 	s.retainTurn(turn)
 	s.compareUnits(scope, session)
-	s.logf("[flat] scope=%s source=%d messages=%d source_tokens=%d tokens=%d limit=%d blocks=%d covered=%d",
-		scope, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.ContextLimit, turn.MatchedBlocks, turn.CoveredMessages)
-	// A loose match is how a block survives a request that renders the same turn
-	// differently, so it is worth a line of its own: it is the one place where the
-	// view keeps a fold the exact identity no longer supports.
-	if view := session.View(); view.Rescued > 0 {
-		s.logf("[units] scope=%s loose rescue units=%d", scope, view.Rescued)
-	}
+	// The entry log reports the sum of every source unit's cached token count.
+	s.logf("[flat] scope=%s source=%d messages=%d source_tokens=%d tokens=%d max_request_bytes=%d blocks=%d covered=%d",
+		scope, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.SourceTokens, maxRequestBytes, turn.MatchedBlocks, turn.CoveredMessages)
 	return turn
 }
 
@@ -59,25 +46,26 @@ func (s *Server) refreshPreparedTurn(turn *preparedTurn) *preparedTurn {
 			s.logf("[flat] refresh scope=%s err=%v", turn.Scope, err)
 			return turn
 		}
-		fresh := s.flatTurnFromSession(turn.Scope, turn.Lane, turn.ContextLimit, turn.Source, turn.Overhead, turn.Flat, turn.Notes)
+		fresh := s.flatTurnFromSession(turn.Scope, turn.Lane, turn.Source, turn.BiliFixedTokens, turn.Flat, turn.Notes)
 		fresh.PluginMode = turn.PluginMode
 		return fresh
 	}
-	// A degraded turn has no session to re-render; keep it as it is.
+	// A degraded turn has no session to re-render; keep its source token count
+	// and update the fixed proxy overhead once the lane has resolved it.
+	if turn.System != "" || turn.BiliFixedTokens > 0 {
+		turn.TokenCount = turn.SourceTokens + turn.BiliFixedTokens
+	}
 	return turn
 }
 
 // flatTurnFromSession builds the wire-independent turn from one rendered view.
-func (s *Server) flatTurnFromSession(scope, lane string, contextLimit int, source []core.CoreMessage, overhead int, session *flatSession, notes []string) *preparedTurn {
+func (s *Server) flatTurnFromSession(scope, lane string, source []core.CoreMessage, biliFixed int, session *flatSession, notes []string) *preparedTurn {
 	view := session.View()
-	sourceTokens := 0
-	for _, message := range source {
-		sourceTokens += countMessageTokens(message)
-	}
 	viewTokens := 0
-	for _, message := range view.Messages {
-		viewTokens += countMessageTokens(message)
+	for _, tokens := range view.ElementTokens {
+		viewTokens += tokens
 	}
+	viewTokens += view.ExtraTokens
 	compressible := make([]bool, len(view.Messages))
 	for i := range compressible {
 		compressible[i] = view.UnitOf[i] >= 0
@@ -88,10 +76,10 @@ func (s *Server) flatTurnFromSession(scope, lane string, contextLimit int, sourc
 		Source:          source,
 		Messages:        view.Messages,
 		Compressible:    compressible,
-		SourceTokens:    sourceTokens,
-		TokenCount:      overhead + viewTokens,
-		Overhead:        overhead,
-		ContextLimit:    contextLimit,
+		SourceTokens:    session.sourceTokens,
+		TokenCount:      viewTokens + biliFixed,
+		BiliFixedTokens: biliFixed,
+		ContextLimit:    maxRequestBytes,
 		KeepFrom:        len(source),
 		ProtectedAt:     flatProtectedAt(view),
 		MatchedBlocks:   len(view.Blocks),
@@ -141,7 +129,6 @@ func (s *Server) appendContextUsage(turn *preparedTurn) {
 	note := core.CoreMessage{ID: core.ContextUsageMessageID, Role: core.RoleSystem, ContentType: core.ContentText, Text: &body}
 	turn.Messages = append(turn.Messages, note)
 	turn.Compressible = append(turn.Compressible, false)
-	turn.TokenCount += countMessageTokens(note)
 }
 
 func formatTokenCount(n int) string {
@@ -157,18 +144,14 @@ func formatTokenCount(n int) string {
 
 // flatDegradedTurn keeps a request alive when no ledger view can be built: it
 // sends the cleaned history uncompressed instead of failing the turn.
-func (s *Server) flatDegradedTurn(scope, lane string, contextLimit int, source []core.CoreMessage, tokenCount int) *preparedTurn {
+func (s *Server) flatDegradedTurn(scope, lane string, source []core.CoreMessage) *preparedTurn {
 	compressible := make([]bool, len(source))
 	for i := range compressible {
 		compressible[i] = true
 	}
 	sourceTokens := 0
 	for _, message := range source {
-		sourceTokens += countMessageTokens(message)
-	}
-	overhead := tokenCount - sourceTokens
-	if overhead < 0 {
-		overhead = 0
+		sourceTokens += unitMessageTokens(message, s.imageBilling, s.imageTokenCap)
 	}
 	turn := &preparedTurn{
 		Scope:        scope,
@@ -177,9 +160,8 @@ func (s *Server) flatDegradedTurn(scope, lane string, contextLimit int, source [
 		Messages:     source,
 		Compressible: compressible,
 		SourceTokens: sourceTokens,
-		TokenCount:   overhead + sourceTokens,
-		Overhead:     overhead,
-		ContextLimit: contextLimit,
+		TokenCount:   sourceTokens,
+		ContextLimit: maxRequestBytes,
 		KeepFrom:     len(source),
 		ProtectedAt:  len(source),
 	}
@@ -205,6 +187,23 @@ func (s *Server) flatStandingSystem(source []core.CoreMessage) string {
 		return s.staticSystem + "\n\n" + marker.GenerationBoundaryNote
 	}
 	return s.staticSystem
+}
+
+// biliFixedTokens returns the already-computed token cost of the proxy's own
+// system prompt and appended tool declarations for this request shape. Nothing
+// is tokenized here.
+func (s *Server) biliFixedTokens(source []core.CoreMessage, protocol, mode string, plugin bool) int {
+	if s == nil {
+		return 0
+	}
+	total := s.biliSystemTokens
+	if generationBoundary(source, len(source)) {
+		total = s.biliSystemBoundaryTokens
+	}
+	if !plugin {
+		total += s.biliToolsTokens[protocol+":"+mode]
+	}
+	return total
 }
 
 // executeFlatTool handles the compression surface against the flat ledger. The
@@ -237,7 +236,7 @@ func (s *Server) executeFlatTool(session *flatSession, contextLimit int, lane st
 	if outcome.Failure != "" {
 		parts = append(parts, "rejected "+outcome.Failure)
 	}
-	return strings.Join(parts, "\n"), outcome.Failure != "" && !outcome.Applied, true
+	return strings.Join(parts, "\n"), outcome.Failure != "" && !outcome.Committed, true
 }
 
 // flatToolOutcome reports one intercepted call. The ledger change itself is
@@ -245,12 +244,12 @@ func (s *Server) executeFlatTool(session *flatSession, contextLimit int, lane st
 // or a result the model must read (search hits, a file receipt) rides the next
 // request's tail note.
 type flatToolOutcome struct {
-	Name     string
-	Applied  bool
-	Progress bool
-	Failure  string
-	Note     string
-	Receipt  string
+	Name      string
+	Committed bool
+	Progress  bool
+	Failure   string
+	Note      string
+	Receipt   string
 }
 
 // applyFlatCalls resolves a whole ACP round against ONE view snapshot: every
@@ -365,8 +364,8 @@ func (s *Server) applyFlatCalls(ctx context.Context, session *flatSession, lane 
 	results := session.ApplyOps(ctx, ops)
 	for k, result := range results {
 		outcome := &out[owners[k]]
-		if result.Applied {
-			outcome.Applied = true
+		if result.Committed {
+			outcome.Committed = true
 			outcome.Progress = true
 			outcome.Receipt = appendReceipt(outcome.Receipt, flatOpReceipt(result))
 			continue

@@ -6,6 +6,7 @@ import (
 
 	"billioncontext/internal/core"
 	"billioncontext/internal/flatledger"
+	"billioncontext/internal/imgtokens"
 	"billioncontext/internal/marker"
 	"billioncontext/internal/summary"
 	"billioncontext/internal/unit"
@@ -49,8 +50,17 @@ type flatView struct {
 	// Clean is the cleaned source, Units the unit table it was grouped into.
 	Clean []core.CoreMessage
 	Units unit.Table
+	// UnitTokens is parallel to Units: the token count estimated once for each
+	// unit while the inbound request was parsed.
+	UnitTokens []int
 	// Hashes is parallel to Units: the ledger hash of each unit.
 	Hashes []flatledger.Hash
+	// ElementTokens is parallel to Elements: a unit's cached token count or a
+	// block's stored summary token count.
+	ElementTokens []int
+	// ExtraTokens counts visible copies appended outside Elements (the rescued
+	// newest user message and decompressed text).
+	ExtraTokens int
 	// VisibleUnits lists the source unit index of each visible unit, in view order;
 	// a compress range addresses this list through mNNNNN.
 	VisibleUnits []int
@@ -60,10 +70,6 @@ type flatView struct {
 	// A tool pair is several messages but one element and therefore one hash;
 	// nothing in the engine may derive a sequence per wire message.
 	Elements []flatledger.Hash
-	// Loose is parallel to Elements: the loose identity of a unit element, zero
-	// for a summary. A block records it, so the fold it creates survives the next
-	// request even when that request renders the same turn differently.
-	Loose []flatledger.Hash
 	// ElementAt is parallel to Messages: the Elements index of the element the
 	// message belongs to (a summary message owns its own element).
 	ElementAt []int
@@ -73,9 +79,6 @@ type flatView struct {
 	SourceElementAt []int
 	// RefAt[i] is the view position of the i-th visible unit (mNNNNN).
 	RefAt []int
-	// Rescued counts the units this render matched only in loose space: the
-	// number of units a re-rendering would otherwise have cost a fold.
-	Rescued int
 	// LastUserUnit is the source unit that carries the last real user message
 	// (a tool result is wire-role user but belongs to the tool loop). -1 when
 	// the source has none.
@@ -128,6 +131,11 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 	if err != nil {
 		return flatView{}, fmt.Errorf("flat view: %w", err)
 	}
+	unitTokens := unitTokensForSource(clean, table, imgtokens.BillingAuto, 0)
+	return buildFlatViewCleanTable(clean, ledger, numbering, table, unitTokens)
+}
+
+func buildFlatViewCleanTable(clean []core.CoreMessage, ledger *flatledger.Ledger, numbering *flatNumbering, table unit.Table, unitTokens []int) (flatView, error) {
 	hashes := make([]flatledger.Hash, 0, table.Len())
 	for _, id := range table.IDs {
 		hash, ok := flatledger.FromIdentity(id)
@@ -136,15 +144,7 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 		}
 		hashes = append(hashes, hash)
 	}
-	looseHashes := make([]flatledger.Hash, 0, table.Len())
-	for _, id := range table.Loose {
-		hash, ok := flatledger.FromIdentity(id)
-		if !ok {
-			return flatView{}, fmt.Errorf("flat view: loose identity %q is not a hash", id)
-		}
-		looseHashes = append(looseHashes, hash)
-	}
-	result := ledger.Render(hashes, looseHashes)
+	result := ledger.Render(hashes)
 	// Allocate bNN for every match event, in match-discovery order. A nested or
 	// dead block already consumes a number even though it is not in the visible
 	// output; the visible view.Blocks is only a numbered subset.
@@ -177,9 +177,8 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 		RefAt:        make([]int, 0, table.Len()),
 		Clean:        clean,
 		Units:        table,
+		UnitTokens:   unitTokens,
 		Hashes:       hashes,
-		Loose:        looseHashes,
-		Rescued:      result.Rescued,
 		Ledger:       ledger,
 		LastUserUnit: lastUserUnit,
 	}
@@ -231,7 +230,7 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 			view.Blocks = append(view.Blocks, flatViewBlock{Number: number, Block: block, Units: unitIndexes, Element: element})
 			infos = append(infos, elementInfo{unit: -1, number: number, block: block})
 			view.Elements = append(view.Elements, block.ID())
-			view.Loose = append(view.Loose, flatledger.Hash{})
+			view.ElementTokens = append(view.ElementTokens, block.SummaryTokens)
 			continue
 		}
 		if inputPos >= len(hashes) {
@@ -253,7 +252,7 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 		}
 		infos = append(infos, elementInfo{unit: u})
 		view.Elements = append(view.Elements, hashes[u])
-		view.Loose = append(view.Loose, looseHashes[u])
+		view.ElementTokens = append(view.ElementTokens, unitTokens[u])
 	}
 	if inputPos != len(hashes) {
 		return flatView{}, fmt.Errorf("flat view: matcher consumed %d of %d units", inputPos, len(hashes))

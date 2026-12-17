@@ -35,7 +35,7 @@ func (s *Server) modeName() string {
 }
 
 // setMode switches the tool-loop owner. Retained views are dropped on every
-// switch: a view kept under the old owner must not be applied under the new one,
+// switch: a view kept under the old owner must not be committed under the new one,
 // and proxy mode has no ACP endpoint at all.
 func (s *Server) setMode(mode string) error {
 	switch strings.ToLower(strings.TrimSpace(mode)) {

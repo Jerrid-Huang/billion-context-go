@@ -70,7 +70,7 @@ export type ForwardToolResult = {
   tool?: string;
   conversationId?: string;
   result: string;
-  outcome?: "applied" | "partial" | "refused" | "success" | "failure";
+  outcome?: "committed" | "partial" | "refused" | "success" | "failure";
   blocksCreated?: number;
 };
 

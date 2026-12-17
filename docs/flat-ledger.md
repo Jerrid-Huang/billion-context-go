@@ -8,18 +8,15 @@ database; `bNN` is computed per downstream request.
 
 ```sql
 CREATE TABLE summary_blocks (
-    block_id       bytea   PRIMARY KEY,  -- H(summary || last_hash), content identity
+    block_id       bytea   PRIMARY KEY,  -- opaque random block token
     units          bytea[] NOT NULL,     -- unit hashes, WITHOUT the last element
     last_id        bytea   NOT NULL,     -- the last element, stored separately
-    loose_units    bytea[],              -- the same, in loose space (0018)
-    loose_last     bytea,                -- loose identity of last_id
     summary_hash   bytea   NOT NULL,     -- hash of the summary text
     summary        text    NOT NULL,
     summary_tokens integer NOT NULL DEFAULT 0,
     alive          boolean NOT NULL DEFAULT true
 );
 CREATE UNIQUE INDEX idx_summary_blocks_last_id ON summary_blocks (last_id);
-CREATE INDEX idx_summary_blocks_loose_last ON summary_blocks (loose_last);
 ```
 
 A unit is one wire message, or a tool call together with the results that answer
@@ -64,26 +61,18 @@ Matching ignores `alive`. A dead row is still a candidate, which keeps its
 parents matching; after the pass the render expands every dead block, so a
 deleted fold reappears inline.
 
-### Loose identity
+### Canonical identity
 
 The same turn does not always arrive as the same bytes: a client that switches
 wire protocol re-renders its history, so one lane leaves tool-call markup
 (`<|DSML| ...>`) in an assistant text that another lane parsed away, and lanes
 disagree about spaces, tabs, newlines and the Unicode spaces different encoders
-emit for the same layout. `unit.Hash` therefore hashes a loose form of the text:
-tool-call markup is dropped and every whitespace rune is removed, decoded as
-UTF-8 so U+00A0, U+3000 and U+2028 fall with the ASCII ones (a byte that is not
-valid UTF-8 is kept, so a non-UTF-8 payload still hashes deterministically).
-`unit.LooseHash` is the same value under its old name.
-
-The rows still store both sequences and the matcher still tries the exact one
-before `byLooseLast`, but with the two identities equal the loose pass is the
-same walk: the split is kept because the storage format and the rescue log stay
-as they were. A fold that only held in loose space is counted and logged
-(`[units] loose rescue units=N`), and a divergence line says whether it was
-`kept` or `broken`. Rows written before this identity change hold hashes the
-current renderer no longer produces: the ledger was rebuilt from live traffic
-rather than migrated.
+emit for the same layout. `unit.Hash` therefore normalizes the text before
+hashing: tool-call markup is dropped and every whitespace rune is removed,
+decoded as UTF-8 so U+00A0, U+3000 and U+2028 fall with the ASCII ones (a byte
+that is not valid UTF-8 is kept, so a non-UTF-8 payload still hashes
+deterministically). This canonical hash is the unit's only identity; rows and
+matching use it directly, with no secondary fallback space.
 
 ## Tool semantics (per downstream request)
 
@@ -110,7 +99,7 @@ The model surface is four tools: `compress`, `decompress`, `delete`,
 `tool_result` pair in the upstream conversation: the round is dropped, the
 ledger is mutated, and the next request is a fresh render of the same source.
 Failures and read results the model must see (search hits, a file receipt) are
-appended to the tail note of the next request instead. A round that applied
+appended to the tail note of the next request instead. A round that committed
 nothing for three consecutive requests fails the turn; a conversation that is
 being folded by a background job answers `beingCompressed` (503 + Retry-After)
 until the job finishes.

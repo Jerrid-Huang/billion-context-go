@@ -3,7 +3,6 @@ package server
 import (
 	"io"
 	"net/http"
-	"unicode/utf8"
 )
 
 // laneRound is one decoded upstream round, wire-independent.
@@ -55,6 +54,18 @@ type laneWire interface {
 	Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn, bool, error)
 }
 
+// logRenderedTurn records the rendered exit TokenCount: visible unit and block
+// caches plus the fixed proxy/system/tool overhead. The entry log in
+// prepareFlatTurn carries only source-unit tokens.
+func (s *Server) logRenderedTurn(turn *preparedTurn) {
+	if turn == nil {
+		return
+	}
+	s.logf("[turn] scope=%s lane=%s source=%d messages=%d source_tokens=%d tokens=%d max_request_bytes=%d blocks=%d matched=%d unmatched=%d covered=%d",
+		turn.Scope, turn.Lane, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.ContextLimit,
+		turn.MatchedBlocks+turn.UnmatchedBlocks, turn.MatchedBlocks, turn.UnmatchedBlocks, turn.CoveredMessages)
+}
+
 // serveTurnLoop is the one request driver: guards, rounds, ACP interception,
 // overflow fold, failure accounting and the final relay. A lane never repeats
 // it.
@@ -65,6 +76,7 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 	if s.beingCompressed(w, turn) {
 		return
 	}
+	s.logRenderedTurn(turn)
 	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency()) {
 		lane.Emergency(w, r, turn, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
 		return
@@ -98,7 +110,7 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 		}
 		respBody, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		failedChars := utf8.RuneCount(body)
+		failedChars := len(body)
 		lane.Release(body)
 		if readErr != nil {
 			s.logf("[server] read upstream response: %v", readErr)
@@ -111,10 +123,10 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 				return
 			}
 			if isContextOverflow(resp.StatusCode, respBody) && overflowAttempts < overflowRetryLimit {
-				applied, oerr := lane.Fold(r, turn, failedChars)
+				committed, oerr := lane.Fold(r, turn, failedChars)
 				if oerr != nil {
 					s.logf("[overflow] compress failed: %v", oerr)
-				} else if applied > 0 {
+				} else if committed > 0 {
 					overflowAttempts++
 					rendered, rerr := lane.Render(turn)
 					if rerr != nil {
@@ -124,7 +136,7 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 					}
 					turn = rendered
 					notes = notes[:0]
-					s.logf("[overflow] retry scope=%s round=%d attempts=%d body_chars=%d", turn.Scope, round, overflowAttempts, failedChars)
+					s.logf("[overflow] retry scope=%s round=%d attempts=%d body_bytes=%d", turn.Scope, round, overflowAttempts, failedChars)
 					continue
 				}
 			}
@@ -167,7 +179,7 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 				failedRounds = 0
 			}
 			if failedRounds >= acpFailureLimit {
-				s.logf("[loop] scope=%s round=%d gave up after %d rounds without an applied call", turn.Scope, round, failedRounds)
+				s.logf("[loop] scope=%s round=%d gave up after %d rounds without an committed call", turn.Scope, round, failedRounds)
 				writeError(w, http.StatusInternalServerError, "compression_loop_failed", acpGiveUpMessage)
 				return
 			}
@@ -265,7 +277,7 @@ func (s *Server) serveStreamLoop(w http.ResponseWriter, r *http.Request, lane la
 			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound request")
 			return
 		}
-		bodyChars := utf8.RuneCount(body)
+		bodyChars := len(body)
 		resp, postErr := stream.Open(r, body)
 		lane.Release(body)
 		if postErr != nil {
@@ -281,10 +293,10 @@ func (s *Server) serveStreamLoop(w http.ResponseWriter, r *http.Request, lane la
 				return
 			}
 			if isContextOverflow(resp.StatusCode, errBody) && overflowAttempts < overflowRetryLimit {
-				applied, foldErr := lane.Fold(r, turn, bodyChars)
+				committed, foldErr := lane.Fold(r, turn, bodyChars)
 				if foldErr != nil {
 					s.logf("[overflow] compress failed: %v", foldErr)
-				} else if applied > 0 {
+				} else if committed > 0 {
 					overflowAttempts++
 					turn, err = lane.Render(turn)
 					if err != nil {

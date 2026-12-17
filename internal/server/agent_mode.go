@@ -194,7 +194,7 @@ func (s *Server) servePluginTool(w http.ResponseWriter, r *http.Request) {
 			text = strings.TrimSpace(text) + "\n\n" + expanded
 		}
 	}
-	outcome := "applied"
+	outcome := "committed"
 	if failed {
 		outcome = "refused"
 	}
@@ -225,6 +225,9 @@ func (s *flatSession) Owned() *flatSession {
 	}
 	sig := s.sig
 	store := s.store
+	table := s.table
+	unitTokens := s.unitTokens
+	sourceTokens := s.sourceTokens
 	numbering := s.numbering.clone()
 	decompressed := make(map[int]bool, len(s.decompressed))
 	for number, done := range s.decompressed {
@@ -235,6 +238,9 @@ func (s *flatSession) Owned() *flatSession {
 		source:       source,
 		sig:          sig,
 		store:        store,
+		table:        table,
+		unitTokens:   unitTokens,
+		sourceTokens: sourceTokens,
 		numbering:    numbering,
 		decompressed: decompressed,
 	}

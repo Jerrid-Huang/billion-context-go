@@ -34,8 +34,8 @@ func TestFlatViewNumbersMatchEventsNotVisibleBlocks(t *testing.T) {
 		}
 		hashes[i] = hash
 	}
-	child := flatledger.NewBlock([]flatledger.Hash{hashes[0]}, hashes[1], nil, flatledger.Hash{}, "child", 1)
-	parent := flatledger.NewBlock([]flatledger.Hash{child.ID()}, hashes[2], nil, flatledger.Hash{}, "parent", 1)
+	child := flatledger.NewBlock([]flatledger.Hash{hashes[0]}, hashes[1], "child", 1)
+	parent := flatledger.NewBlock([]flatledger.Hash{child.ID()}, hashes[2], "parent", 1)
 	view, err := buildFlatViewClean(messages, flatledger.New([]flatledger.Block{child, parent}), newFlatNumbering())
 	if err != nil {
 		t.Fatal(err)
@@ -71,8 +71,8 @@ func TestFlatViewDeadParentShowsChildMatchNumber(t *testing.T) {
 		}
 		hashes[i] = hash
 	}
-	child := flatledger.NewBlock([]flatledger.Hash{hashes[0]}, hashes[1], nil, flatledger.Hash{}, "child", 1)
-	parent := flatledger.NewBlock([]flatledger.Hash{child.ID()}, hashes[2], nil, flatledger.Hash{}, "parent", 1)
+	child := flatledger.NewBlock([]flatledger.Hash{hashes[0]}, hashes[1], "child", 1)
+	parent := flatledger.NewBlock([]flatledger.Hash{child.ID()}, hashes[2], "parent", 1)
 	parent.Alive = false
 	view, err := buildFlatViewClean(messages, flatledger.New([]flatledger.Block{child, parent}), newFlatNumbering())
 	if err != nil {

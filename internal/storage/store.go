@@ -116,15 +116,15 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_version (
 		version integer PRIMARY KEY,
 		name text NOT NULL,
-		applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		committed_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		return fmt.Errorf("storage: migrate: create schema_version: %w", err)
 	}
-	var applied int
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&applied); err != nil {
+	var currentVersion int
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&currentVersion); err != nil {
 		return fmt.Errorf("storage: migrate: read version: %w", err)
 	}
 	for _, m := range migrations {
-		if m.version <= applied {
+		if m.version <= currentVersion {
 			continue
 		}
 		if _, err := tx.Exec(ctx, m.sql); err != nil {

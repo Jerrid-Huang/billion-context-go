@@ -3,7 +3,7 @@ package probe
 // Package probe implements the TCP-like window probe used to compress a
 // sequence that already exceeds the upstream context. It is deliberately
 // storage-free: the caller supplies opaque refs and a ProbeFunc, and the
-// runner only segments, parallelizes, applies match-replacements and adapts W.
+// runner only segments, parallelizes, commits match-replacements and adapts W.
 
 import (
 	"context"
@@ -60,8 +60,8 @@ type Options struct {
 var (
 	// ErrTooLong is returned when a single oversized ref cannot be sent.
 	ErrTooLong = errors.New("probe: context too long")
-	// ErrNoProgress is returned when a full pass applies no compression.
-	ErrNoProgress = errors.New("probe: no compression applied")
+	// ErrNoProgress is returned when a full pass commits no compression.
+	ErrNoProgress = errors.New("probe: no compression committed")
 )
 
 // Result is the compressed sequence and the final window.
@@ -97,7 +97,7 @@ func (o Options) withDefaults() Options {
 }
 
 // Run compresses refs until one window covers the whole sequence. It never
-// re-matches blocks from storage: replacements are applied positionally.
+// re-matches blocks from storage: replacements are committed positionally.
 func Run(ctx context.Context, refs []Ref, opt Options, probe ProbeFunc) (Result, error) {
 	opt = opt.withDefaults()
 	refs = append([]Ref(nil), refs...)
@@ -190,7 +190,7 @@ func Run(ctx context.Context, refs []Ref, opt Options, probe ProbeFunc) (Result,
 			opt.W = next
 		}
 
-		applied := 0
+		committed := 0
 		delta := 0
 		firstLocal := []Ref(nil)
 		firstOK := replies[0].Err == nil
@@ -210,7 +210,7 @@ func Run(ctx context.Context, refs []Ref, opt Options, probe ProbeFunc) (Result,
 			}
 			refs = splice(refs, i+delta, len(segs[k]), local)
 			delta += len(local) - len(segs[k])
-			applied += n
+			committed += n
 		}
 		if firstLocal == nil && firstOK {
 			firstLocal = segs[0]
@@ -218,7 +218,7 @@ func Run(ctx context.Context, refs []Ref, opt Options, probe ProbeFunc) (Result,
 
 		if reachesTail {
 			if i == 0 {
-				if applied == 0 {
+				if committed == 0 {
 					if failed {
 						continue
 					}
@@ -239,7 +239,7 @@ func Run(ctx context.Context, refs []Ref, opt Options, probe ProbeFunc) (Result,
 				break
 			}
 		}
-		if applied == 0 && !failed {
+		if committed == 0 && !failed {
 			return Result{Refs: refs, W: opt.W, Passes: passes}, ErrNoProgress
 		}
 	}

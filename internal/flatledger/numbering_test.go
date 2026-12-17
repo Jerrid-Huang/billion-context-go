@@ -10,11 +10,11 @@ func numberingHash(b byte) Hash {
 
 func TestMatchRecordsNestedEventsInDiscoveryOrder(t *testing.T) {
 	h1, h2, h3 := numberingHash(1), numberingHash(2), numberingHash(3)
-	child := NewBlock([]Hash{h1}, h2, nil, Hash{}, "child", 1)
-	parent := NewBlock([]Hash{child.ID()}, h3, nil, Hash{}, "parent", 1)
+	child := NewBlock([]Hash{h1}, h2, "child", 1)
+	parent := NewBlock([]Hash{child.ID()}, h3, "parent", 1)
 	ledger := New([]Block{child, parent})
 
-	result := ledger.Render([]Hash{h1, h2, h3}, nil)
+	result := ledger.Render([]Hash{h1, h2, h3})
 	if len(result.Hits) != 2 {
 		t.Fatalf("hits = %d, want child then parent", len(result.Hits))
 	}
@@ -32,12 +32,12 @@ func TestMatchRecordsNestedEventsInDiscoveryOrder(t *testing.T) {
 
 func TestRenderDeadParentKeepsChildMatchOrigin(t *testing.T) {
 	h1, h2, h3 := numberingHash(11), numberingHash(12), numberingHash(13)
-	child := NewBlock([]Hash{h1}, h2, nil, Hash{}, "child", 1)
-	parent := NewBlock([]Hash{child.ID()}, h3, nil, Hash{}, "parent", 1)
+	child := NewBlock([]Hash{h1}, h2, "child", 1)
+	parent := NewBlock([]Hash{child.ID()}, h3, "parent", 1)
 	parent.Alive = false
 	ledger := New([]Block{child, parent})
 
-	result := ledger.Render([]Hash{h1, h2, h3}, nil)
+	result := ledger.Render([]Hash{h1, h2, h3})
 	if len(result.Hits) != 2 || result.Hits[0].Block.ID() != child.ID() || result.Hits[1].Block.ID() != parent.ID() {
 		t.Fatalf("hits = %#v, want child then dead parent", result.Hits)
 	}
@@ -54,10 +54,10 @@ func TestRenderDeadParentKeepsChildMatchOrigin(t *testing.T) {
 
 func TestRepeatedBlockMatchHasDistinctEvents(t *testing.T) {
 	h1, h2 := numberingHash(21), numberingHash(22)
-	block := NewBlock([]Hash{h1}, h2, nil, Hash{}, "repeat", 1)
+	block := NewBlock([]Hash{h1}, h2, "repeat", 1)
 	ledger := New([]Block{block})
 
-	result := ledger.Match([]Hash{h1, h2, h1, h2}, nil)
+	result := ledger.Match([]Hash{h1, h2, h1, h2})
 	if len(result.Hits) != 2 || result.Hits[0].Block.ID() != block.ID() || result.Hits[1].Block.ID() != block.ID() {
 		t.Fatalf("hits = %#v, want two match events", result.Hits)
 	}

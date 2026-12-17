@@ -48,7 +48,7 @@ type StreamDecoder[T any] struct {
 
 // NewStreamDecoder creates a new streaming decoder.
 // It does NOT modify the passed registry (the registry may be shared with
-// direct ParseObject callers); copy-on-read string semantics are applied
+// direct ParseObject callers); copy-on-read string semantics apply
 // per-decoder instead.
 //
 // The registry must have been built for type T. If not, the first decode

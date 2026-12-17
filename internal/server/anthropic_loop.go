@@ -14,7 +14,7 @@ import (
 // correct a bad range once or twice instead of spinning forever.
 const acpFailureLimit = 3
 
-// serveTurn runs the Anthropic lane. The compression plan is already applied to
+// serveTurn runs the Anthropic lane. The compression plan is already committed to
 // turn.Messages; this function renders it, forwards the request, and executes
 // any ACP tool calls locally until the upstream stops asking for them.
 //
@@ -53,18 +53,18 @@ func (s *Server) serveTurn(w http.ResponseWriter, r *http.Request, req *anthropi
 }
 
 // applyFlatRound resolves one ACP round against the turn's session and returns
-// how many calls applied plus the notes the next request must carry. It never
+// how many calls committed plus the notes the next request must carry. It never
 // writes a tool result: the mutation is visible in the re-rendered view.
 func (s *Server) applyFlatRound(turn *preparedTurn, calls []acpCall) (bool, []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	outcomes := s.applyFlatCalls(ctx, turn.Flat, turn.Lane, calls)
-	applied := 0
+	committed := 0
 	progress := false
 	notes := make([]string, 0, len(outcomes))
 	for i, outcome := range outcomes {
-		if outcome.Applied {
-			applied++
+		if outcome.Committed {
+			committed++
 		}
 		if outcome.Progress {
 			progress = true
@@ -74,13 +74,13 @@ func (s *Server) applyFlatRound(turn *preparedTurn, calls []acpCall) (bool, []st
 		} else if outcome.Note != "" {
 			notes = append(notes, outcome.Note)
 		}
-		s.logf("[loop] scope=%s tool=%s applied=%v failure=%q", turn.Scope, callName(calls, i), outcome.Applied, outcome.Failure)
+		s.logf("[loop] scope=%s tool=%s committed=%v failure=%q", turn.Scope, callName(calls, i), outcome.Committed, outcome.Failure)
 	}
 	return progress, notes
 }
 
 // acpGiveUpMessage is the failure a turn reports after acpFailureLimit rounds
-// that applied no ACP call.
+// that committed no ACP call.
 const acpGiveUpMessage = "the compression loop could not apply any tool call in three consecutive rounds; retry the request"
 
 // callName returns the tool name of the i-th call, for logs and notes.

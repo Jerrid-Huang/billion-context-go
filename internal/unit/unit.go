@@ -291,11 +291,6 @@ func hashContentType(ct core.MessageContentType) core.MessageContentType {
 type Table struct {
 	// IDs is one unit.Hash per unit, in source order of the unit heads.
 	IDs []string
-	// Loose is parallel to IDs: the render-tolerant identity of the same unit.
-	// The matcher falls back to it when the strict sequence fails, so a turn
-	// that arrived in another rendering (another wire protocol, another client)
-	// still matches the block built from it.
-	Loose []string
 	// UnitOf is parallel to the source messages: the unit each one belongs to.
 	UnitOf []int
 	// sources is parallel to IDs: the source message indexes, in order.
@@ -319,7 +314,6 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 	}
 	table := Table{
 		IDs:     make([]string, len(units)),
-		Loose:   make([]string, len(units)),
 		UnitOf:  make([]int, len(messages)),
 		sources: sources,
 	}
@@ -328,7 +322,6 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 	}
 	for unit := range units {
 		table.IDs[unit] = units[unit].Hash()
-		table.Loose[unit] = units[unit].LooseHash()
 		for _, at := range sources[unit] {
 			table.UnitOf[at] = unit
 		}
@@ -338,17 +331,10 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 
 // Hash is the protocol-neutral unit identity. There are deliberately no type
 // tags or length prefixes: fields are concatenated in fixed order, and tool
-// arguments are canonicalized before hashing. The identity is the loose one: a
-// wire switch must never change it, so render-only differences (tool-call
-// markup, every whitespace rune) are removed before hashing.
-func (u Unit) Hash() string { return u.hash(looseText) }
-
-// LooseHash is Hash under its old name. The two identities were merged when the
-// strict one proved unable to survive a protocol switch; the method and the
-// stored loose columns stay so existing rows keep their shape.
-func (u Unit) LooseHash() string { return u.Hash() }
-
-func (u Unit) hash(normalize func(string) string) string {
+// arguments are canonicalized before hashing. A wire switch must never change
+// it, so render-only differences (tool-call markup, every whitespace rune) are
+// removed before hashing.
+func (u Unit) Hash() string {
 	h := sha256.New()
 	switch u.Kind {
 	case KindTool:
@@ -399,7 +385,7 @@ func unitText(m core.CoreMessage) string {
 	if len(mediaSeeds(m)) > 0 && len(imageHandleRE.FindAllStringSubmatch(text, -1)) > 0 {
 		return ""
 	}
-	return looseText(text)
+	return canonicalText(text)
 }
 
 func mediaSeeds(m core.CoreMessage) []string {
@@ -431,9 +417,9 @@ func canonicalToolResultText(m core.CoreMessage) string {
 		decoder.UseNumber()
 		if err := decoder.Decode(&value); err == nil {
 			if flattened, ok := flattenResultValue(value); ok {
-				return looseText(flattened)
+				return canonicalText(flattened)
 			}
-			return looseText(wire.CanonicalToolArgs(trimmed))
+			return canonicalText(wire.CanonicalToolArgs(trimmed))
 		}
 	}
 	return unitText(m)
@@ -482,11 +468,11 @@ func normalizeText(text string) string {
 	return norm.NFC.String(text)
 }
 
-// looseText drops what a wire protocol may add to the same turn without
+// canonicalText drops what a wire protocol may add to the same turn without
 // changing it: tool-call markup a lane left in the text, and every whitespace
 // rune. Markup goes first because an unterminated marker runs to the end of its
 // line, which only newline removal would hide.
-func looseText(text string) string {
+func canonicalText(text string) string {
 	text = normalizeText(text)
 	text = stripToolMarkup(text)
 	text = canonicalImageText(text)

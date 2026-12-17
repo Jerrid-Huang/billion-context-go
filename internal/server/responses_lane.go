@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"billioncontext/internal/acp"
@@ -66,15 +65,13 @@ func (s *Server) ServeResponses(w http.ResponseWriter, r *http.Request) {
 	markParsed(r)
 
 	projection := responses.ResponsesToCore(req)
-	system := strings.Join(projection.SystemParts, "\n\n")
-	normalized := normalizeMessages(projection.Msgs)
-	textTokens := normalized.MessageTokens + countLaneTokens(nil, system, req.Tools)
-	tokenCount := textTokens + s.imageTokenCost("responses", body, normalized.HasImages)
+	restoreOutputBudget(r, req.Model, rawBody)
 	markCore(r)
 
-	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), s.judgeContextLimitFor(r, req.Model, rawBody), projection.Msgs, tokenCount)
+	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), projection.Msgs)
 	markPrepared(r)
 	turn.PluginMode = s.pluginModeFromRequest(r)
+	turn.BiliFixedTokens = s.biliFixedTokens(projection.Msgs, "responses", noteModeFromRawTools(req.Tools), turn.PluginMode)
 	s.serveResponsesTurn(w, r, req, rawBody, projection, turn)
 }
 
@@ -167,7 +164,7 @@ func buildResponsesOutboundBody(rawBody map[string]jsonkit.RawMessage, input jso
 
 // responsesACPCalls partitions a response's output into proxy-owned function
 // calls and reports whether it also carries a client-owned call. A round may
-// mix both: the ACP calls are applied locally and stripped from the response,
+// mix both: the ACP calls are committed locally and stripped from the response,
 // while the client's own calls are handed back to the host.
 func (s *Server) responsesACPCalls(output []jsonkit.RawMessage, isACP func(string) bool) ([]acpCall, bool) {
 	calls := make([]acpCall, 0, len(output))

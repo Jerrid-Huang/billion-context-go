@@ -21,7 +21,7 @@ const (
 	BlockedRef = "BLOCKED"
 )
 
-// refPattern mirrors the kernel's /^m0*(\d{1,7})$/ (applied after trimming
+// refPattern mirrors the kernel's /^m0*(\d{1,7})$/ (matched after trimming
 // and lowercasing). Go's regexp [0-9] is ASCII-only, matching JavaScript's
 // \d.
 var refPattern = regexp.MustCompile("^m0*([0-9]{1,7})$")

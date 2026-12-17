@@ -41,13 +41,20 @@ func (s *Server) ServeGoogle(w http.ResponseWriter, r *http.Request) {
 
 	model := googleModelFromPath(r.URL.Path)
 	flat := google.GoogleToCore(req)
-	normalized := normalizeMessages(flat.Msgs)
-	textTokens := normalized.MessageTokens + countLaneTokens(nil, flat.SystemText, req.Tools)
-	tokenCount := textTokens + s.imageTokenCost("google", body, normalized.HasImages)
+	restoreOutputBudget(r, model, rawBody)
 	markCore(r)
-	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), s.judgeContextLimitFor(r, model, rawBody), flat.Msgs, tokenCount)
+	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
 	markPrepared(r)
 	turn.PluginMode = s.pluginModeFromRequest(r)
+	var googleNames []string
+	for _, tool := range req.Tools {
+		for _, declaration := range tool.FunctionDeclarations {
+			if declaration.Name != nil {
+				googleNames = append(googleNames, *declaration.Name)
+			}
+		}
+	}
+	turn.BiliFixedTokens = s.biliFixedTokens(flat.Msgs, "google", acp.NoteMode(googleNames), turn.PluginMode)
 
 	s.serveGoogleTurn(w, r, turn, rawBody, model, flat.SystemText)
 }

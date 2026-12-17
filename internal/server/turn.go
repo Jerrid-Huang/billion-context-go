@@ -1,17 +1,14 @@
 package server
 
 import (
-	"billioncontext/internal/jsonkit"
 	"bytes"
-	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 
-	"billioncontext/internal/config"
 	"billioncontext/internal/core"
-	"billioncontext/internal/tokenize"
+	"billioncontext/internal/jsonkit"
 )
 
 var refCitation = regexp.MustCompile(`\bm([0-9]{4,})\b`)
@@ -84,10 +81,9 @@ type preparedTurn struct {
 	SourceTokens int
 	TokenCount   int
 	ContextLimit int
-	// Overhead is the part of TokenCount that is not source messages (system
-	// prompt, tool declarations). A refresh keeps it constant while the view
-	// shrinks, instead of re-deriving it from an already-rendered count.
-	Overhead int
+	// BiliFixedTokens is the cached token count of the proxy's own standing
+	// system prompt and appended tool declarations for this protocol/mode.
+	BiliFixedTokens int
 	// KeepFrom is the first source index of the soft-protected recent zone;
 	// ProtectedAt is the first rendered message at or after it. The overflow
 	// probe uses ProtectedAt as the exclusive end of the compressible prefix.
@@ -117,53 +113,34 @@ type preparedTurn struct {
 	Notes []string
 }
 
-// overContext reports that the rendered prompt already exceeds the model
-// window. Posting it would only produce a truncated stream (or an upstream
-// 400), so the lanes start asynchronous compression before sending.
+// maxRequestBytes is the HTTP-level request length guard. It is deliberately
+// not a model window and never stops emergency compression.
+const maxRequestBytes = 8 << 20
+
+// overContext reports that the rendered outbound text already exceeds the
+// request-length guard.
 func (t *preparedTurn) overContext() bool {
-	return t != nil && t.ContextLimit > 0 && t.TokenCount > t.ContextLimit
+	return t != nil && t.ContextLimit > 0 && t.outboundTextBytes() > t.ContextLimit
 }
 
-// overDirectEmergency is the stronger threshold: a prompt estimated above one
-// million tokens, or with more than 8 MiB of outbound text, goes straight to
-// asynchronous compression even if the announced context window is larger
-// than the estimate. Images and other binary media are not counted.
-const maxOutboundTextBytes = 8 << 20
-
 func (t *preparedTurn) overDirectEmergency() bool {
+	return t.overContext()
+}
+
+func (t *preparedTurn) outboundTextBytes() int {
 	if t == nil {
-		return false
-	}
-	if t.TokenCount > emergencyDirectTokenLimit {
-		return true
+		return 0
 	}
 	total := len(t.System)
 	for i := range t.Messages {
 		total += len(t.Messages[i].TextBody())
-		if total > maxOutboundTextBytes {
-			return true
-		}
 	}
-	return false
+	return total
 }
 
 // prepareTurn builds the wire view from the unit-hash ledger.
-func (s *Server) prepareTurn(scope, lane string, contextLimit int, messages []core.CoreMessage, tokenCount int) *preparedTurn {
-	return s.prepareFlatTurn(scope, lane, contextLimit, messages, tokenCount)
-}
-
-// countLaneTokens estimates prompt tokens for a non-Anthropic lane.
-func countLaneTokens(messages []core.CoreMessage, system string, tools any) int {
-	total := tokenize.CachedCountTokens(system)
-	for _, message := range messages {
-		total += countMessageTokens(message)
-	}
-	if tools != nil {
-		if encoded, err := jsonkit.Marshal(tools); err == nil {
-			total += tokenize.CachedCountTokens(string(encoded))
-		}
-	}
-	return total
+func (s *Server) prepareTurn(scope, lane string, messages []core.CoreMessage) *preparedTurn {
+	return s.prepareFlatTurn(scope, lane, messages)
 }
 
 // firstCoreUserText returns the first non-empty user message text.
@@ -182,59 +159,6 @@ func firstCoreUserText(messages []core.CoreMessage) string {
 
 // scopeFromRequest names the compression scope. The host plugin sends the
 // conversation id on every request; direct proxy users share "default".
-
-// pluginReportedModel returns the model the host plugin configured. It is
-// honored only from a request that also announces itself as a plugin, the same
-// gate the window header uses.
-func pluginReportedModel(r *http.Request) string {
-	if r == nil || strings.TrimSpace(r.Header.Get("x-bili-plugin")) == "" {
-		return ""
-	}
-	return strings.TrimSpace(r.Header.Get("x-bili-plugin-model"))
-}
-
-// pluginHeadersMatchModel reports whether the plugin-scoped headers may size
-// this request. A body carrying a different model (mid-switch race, or a
-// "provider/model" composite) must not inherit the plugin's window; a missing
-// reported model keeps the window-only trust.
-func pluginHeadersMatchModel(r *http.Request, bodyModel string) bool {
-	reported := pluginReportedModel(r)
-	if reported == "" || bodyModel == "" {
-		return true
-	}
-	if reported == bodyModel {
-		return true
-	}
-	if index := strings.LastIndex(bodyModel, "/"); index >= 0 {
-		return bodyModel[index+1:] == reported
-	}
-	return false
-}
-
-// contextLimitFromRequest reads the provider window the host plugin stamps on
-// every request. The header is protocol-internal: honoring it from a plain
-// client (or for a different model) would let anyone rewrite the context
-// denominator. A missing or implausible value falls back to configured limit.
-func contextLimitFromRequest(r *http.Request, bodyModel string) int {
-	if r == nil {
-		return 0
-	}
-	if strings.TrimSpace(r.Header.Get("x-bili-plugin")) == "" {
-		return 0
-	}
-	if !pluginHeadersMatchModel(r, bodyModel) {
-		return 0
-	}
-	value := strings.TrimSpace(r.Header.Get("x-bili-plugin-context-window"))
-	if value == "" {
-		return 0
-	}
-	n, err := strconv.Atoi(value)
-	if err != nil || n < 2048 || n > 10000000 {
-		return 0
-	}
-	return n
-}
 
 // laneFromRequest names the plugin lane that owns compression for this
 // request. Only a lane with traffic evidence of a durable carrier shape gets
@@ -286,62 +210,36 @@ func scopeFromRequest(r *http.Request) string {
 	return "default"
 }
 
-// maxOutputHeader reports the plugin's configured output budget (same gate as
-// the window header: plugin marker present AND the reported model matches).
+// pluginReportedModel returns the model the host plugin configured. It is
+// honored only from a request that also announces itself as a plugin, the same
+// gate the output-budget header uses.
+func pluginReportedModel(r *http.Request) string {
+	if r == nil || strings.TrimSpace(r.Header.Get("x-bili-plugin")) == "" {
+		return ""
+	}
+	return strings.TrimSpace(r.Header.Get("x-bili-plugin-model"))
+}
+
+// pluginHeadersMatchModel reports whether the plugin-scoped headers may size
+// this request. A body carrying a different model (mid-switch race, or a
+// "provider/model" composite) must not inherit the plugin's output budget; a
+// missing reported model keeps the header-only trust.
+func pluginHeadersMatchModel(r *http.Request, bodyModel string) bool {
+	reported := pluginReportedModel(r)
+	if reported == "" || bodyModel == "" {
+		return true
+	}
+	if reported == bodyModel {
+		return true
+	}
+	if index := strings.LastIndex(bodyModel, "/"); index >= 0 {
+		return bodyModel[index+1:] == reported
+	}
+	return false
+}
+
+// maxOutputHeader carries the plugin's configured output budget.
 const maxOutputHeader = "x-bili-plugin-max-output"
-
-// judgeContextLimit reserves the turn's output budget out of the context window
-// before preflight judge input (#896): reserved = min(maxOutput,
-// cap x window), the same arithmetic the reference proxy logs as
-// "[headroom] effective window 1000000 -> 750000".
-// resolvedContextLimit picks this turn's denominator: the plugin-reported
-// window first (authoritative, header trust already gated), then an explicit
-// operator window, then the built-in per-model table. The boolean reports a
-// low-confidence fallback, whose effective window is floored (#852/#282).
-func (s *Server) resolvedContextLimit(r *http.Request, bodyModel string) (int, bool) {
-	if window := contextLimitFromRequest(r, bodyModel); window > 0 {
-		return window, false
-	}
-	if s.modelContextLimitConfigured {
-		return s.modelContextLimit, false
-	}
-	if window := config.LookupContextLimit(bodyModel); window > 0 {
-		return window, true
-	}
-	return s.modelContextLimit, true
-}
-
-func (s *Server) judgeContextLimitFor(r *http.Request, bodyModel string, rawBody map[string]jsonkit.RawMessage) int {
-	window, fallback := s.resolvedContextLimit(r, bodyModel)
-	judged := s.judgeContextLimit(window, maxOutputFromRequest(r, bodyModel, rawBody))
-	if fallback && judged > 0 && judged < config.FallbackEffectiveWindowFloor {
-		if s.logf != nil {
-			s.logf("[window] fallback context window floored: %d -> %d (model=%q not authoritatively identified; self-heal corrects it if the real window is smaller)",
-				judged, config.FallbackEffectiveWindowFloor, bodyModel)
-		}
-		judged = config.FallbackEffectiveWindowFloor
-	}
-	return judged
-}
-
-func (s *Server) judgeContextLimit(window, maxOutput int) int {
-	if window <= 0 || maxOutput <= 0 || maxOutput >= window {
-		return window
-	}
-	capPct := s.headroomCap
-	if capPct <= 0 || capPct > 1 {
-		capPct = defaultOutputHeadroomMaxPct
-	}
-	reserve := int(math.Floor(float64(window) * capPct))
-	if maxOutput < reserve {
-		reserve = maxOutput
-	}
-	judged := window - reserve
-	if judged <= 0 {
-		return window
-	}
-	return judged
-}
 
 const (
 	sideRequestMaxTokens       = 200
@@ -417,28 +315,30 @@ func bodyHasTools(rawBody map[string]jsonkit.RawMessage) bool {
 	return len(trimmed) > 2 && trimmed[0] == '['
 }
 
-func maxOutputFromRequest(r *http.Request, bodyModel string, rawBody map[string]jsonkit.RawMessage) int {
+// restoreOutputBudget restores an intentionally collapsed output budget before
+// the request is rendered. This is independent of any model context window; it
+// only reacts to the plugin-reported output ceiling and the declared budget.
+func restoreOutputBudget(r *http.Request, bodyModel string, rawBody map[string]jsonkit.RawMessage) {
 	field, value, hasBudget := declaredOutputBudget(rawBody)
-	ceiling := 0
+	ceil := 0
 	if r != nil && strings.TrimSpace(r.Header.Get("x-bili-plugin")) != "" && pluginHeadersMatchModel(r, bodyModel) {
 		if parsed, err := strconv.Atoi(strings.TrimSpace(r.Header.Get(maxOutputHeader))); err == nil && parsed > 0 {
-			ceiling = parsed
+			ceil = parsed
 		}
 	}
 	if !hasBudget {
-		return ceiling
+		return
 	}
-	collapsed := laneFromRequest(r) == "dsh" && ceiling > sideRequestMaxTokens && value < ceiling
+	collapsed := laneFromRequest(r) == "dsh" && ceil > sideRequestMaxTokens && value < ceil
 	if value > sideRequestMaxTokens && !collapsed {
-		return value
+		return
 	}
 	if !bodyHasTools(rawBody) {
-		return value
+		return
 	}
 	target := outputRestoreAbsoluteFloor
-	if ceiling > sideRequestMaxTokens {
-		target = ceiling
+	if ceil > sideRequestMaxTokens {
+		target = ceil
 	}
 	writeOutputBudget(rawBody, field, target)
-	return target
 }

@@ -78,6 +78,12 @@ func DecodeImageDims(b64 string) (int, int, bool) {
 	return imageDimsFromB64([]byte(b64))
 }
 
+// Base64ImageCost returns the estimated token cost of one inline base64 image
+// under the configured billing mode and cap.
+func Base64ImageCost(b64, billing string, configuredCap int) int {
+	return base64ImageCost(b64, ResolveBilling(billing), configuredCap)
+}
+
 // imageDimsFromB64 is DecodeImageDims over raw bytes, so the request walkers
 // never copy a payload just to read its header.
 func imageDimsFromB64(b64 []byte) (int, int, bool) {

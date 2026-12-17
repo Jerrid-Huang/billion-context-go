@@ -18,6 +18,7 @@ import (
 	"billioncontext/internal/core"
 	"billioncontext/internal/flatledger"
 	"billioncontext/internal/storage"
+	"billioncontext/internal/tokenize"
 	"billioncontext/internal/unit"
 )
 
@@ -264,12 +265,7 @@ func importSession(msgs []msgRow, blocks []blockRow, media map[int64]string) ([]
 			fmt.Fprintf(os.Stderr, "skip %s: %v\n", row.BlockID, err)
 			continue
 		}
-		// The unit hashes are recomputed with the current identity, so the loose
-		// sequence is the same sequence: store it so an imported row has the same
-		// shape as one the proxy wrote.
-		looseRefs := refs[:len(refs)-1]
-		looseLast := refs[len(refs)-1]
-		blk := flatledger.NewBlock(refs[:len(refs)-1], refs[len(refs)-1], looseRefs, looseLast, p.Summary, len(p.Summary)/4+1)
+		blk := flatledger.NewBlock(refs[:len(refs)-1], refs[len(refs)-1], p.Summary, tokenize.CachedCountTokens(p.Summary))
 		// TS marks superseded blocks active=0. The new renderer expands a dead
 		// block back to its raw messages, so importing those blocks dead makes
 		// the engine re-compress every range it just replaced. Imported blocks

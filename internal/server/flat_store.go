@@ -90,13 +90,14 @@ func (f *flatStore) lookup(id flatledger.Hash) (flatledger.Block, bool) {
 // again here because a concurrent compress can win the race between the
 // caller's pre-check and the insert.
 func (f *flatStore) add(ctx context.Context, block flatledger.Block) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
 	for _, existing := range f.blocks {
 		if existing.LastID == block.LastID && existing.ID() != block.ID() {
+			f.mu.RUnlock()
 			return storage.ErrUnitBlockLastIDTaken
 		}
 	}
+	f.mu.RUnlock()
 	if f.db != nil {
 		if err := f.db.SaveUnitBlock(ctx, block); err != nil {
 			if errors.Is(err, storage.ErrUnitBlockLastIDTaken) {
@@ -105,14 +106,21 @@ func (f *flatStore) add(ctx context.Context, block flatledger.Block) error {
 			return err
 		}
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, existing := range f.blocks {
+		if existing.LastID == block.LastID && existing.ID() != block.ID() {
+			return storage.ErrUnitBlockLastIDTaken
+		}
+	}
 	f.blocks[block.ID()] = block
 	return nil
 }
 
 func (f *flatStore) setAlive(ctx context.Context, id flatledger.Hash, alive bool) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
 	block, ok := f.blocks[id]
+	f.mu.RUnlock()
 	if !ok {
 		return nil
 	}
@@ -120,6 +128,12 @@ func (f *flatStore) setAlive(ctx context.Context, id flatledger.Hash, alive bool
 		if err := f.db.SetUnitBlockAlive(ctx, id, alive); err != nil {
 			return err
 		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	block, ok = f.blocks[id]
+	if !ok {
+		return nil
 	}
 	block.Alive = alive
 	if !alive {

@@ -85,13 +85,16 @@ func (s *Server) ServeOpenAI(w http.ResponseWriter, r *http.Request) {
 	markParsed(r)
 
 	flat := openai.OpenAIToCore(req)
-	normalized := normalizeMessages(flat.Msgs)
-	textTokens := normalized.MessageTokens + countLaneTokens(nil, flat.SystemText, req.Tools)
-	tokenCount := textTokens + s.imageTokenCost("openai", body, normalized.HasImages)
+	restoreOutputBudget(r, req.Model, rawBody)
 	markCore(r)
-	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), s.judgeContextLimitFor(r, req.Model, rawBody), flat.Msgs, tokenCount)
+	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
 	markPrepared(r)
 	turn.PluginMode = s.pluginModeFromRequest(r)
+	names := make([]string, 0, len(req.Tools))
+	for _, tool := range req.Tools {
+		names = append(names, tool.Function.Name)
+	}
+	turn.BiliFixedTokens = s.biliFixedTokens(flat.Msgs, "openai", acp.NoteMode(names), turn.PluginMode)
 
 	s.serveOpenAITurn(w, r, req, rawBody, flat.SystemText, turn)
 }
@@ -100,7 +103,6 @@ func (s *Server) ServeOpenAI(w http.ResponseWriter, r *http.Request) {
 // relays or synthesizes the client response.
 func (s *Server) serveOpenAITurn(w http.ResponseWriter, r *http.Request, req *openai.OpenAIRequestBody, rawBody map[string]jsonkit.RawMessage, systemText string, turn *preparedTurn) {
 	clientStreams := openAIClientStreams(req, rawBody)
-	s.logf("[turn] scope=%s source=%d messages=%d source_tokens=%d tokens=%d limit=%d blocks=%d matched=%d unmatched=%d covered=%d stream=%v", turn.Scope, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.ContextLimit, turn.MatchedBlocks+turn.UnmatchedBlocks, turn.MatchedBlocks, turn.UnmatchedBlocks, turn.CoveredMessages, clientStreams)
 	lane := &openAILane{s: s, req: req, rawBody: rawBody, system: systemText, streams: clientStreams}
 	if !turn.PluginMode {
 		merged, err := s.openAIOutboundTools(req.Tools)
@@ -229,7 +231,7 @@ func openAIStringContent(text string) openai.OpenAIContent {
 
 // openAIToolCallSplit partitions one response's calls into proxy-owned ACP
 // calls and reports whether the message also carries a client-owned call. A
-// round may mix both: the ACP calls are applied locally and stripped from the
+// round may mix both: the ACP calls are committed locally and stripped from the
 // response, while the client call is handed back to the host.
 func openAIToolCallSplit(message openAIUpstreamMessage, isACP func(string) bool) ([]acpCall, bool) {
 	calls := make([]acpCall, 0, len(message.ToolCalls)+1)

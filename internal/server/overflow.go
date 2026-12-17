@@ -40,7 +40,7 @@ const (
 var openAIOverflowInstruction = strings.Join([]string{
 	"Compression-only pass. The transcript above is the longest prefix of this conversation that fits the current probe budget; you are not talking to the user and must not continue the conversation.",
 	"",
-	"Decide which visible spans are safe to fold into summaries. Compress spans whose details have already been consumed or whose information density is low. Return one or more compress blocks in this single answer: each block becomes its own compress call, applied in the order you write them. Never compress the most recent turns or the current user request; they are not included in this probe.",
+	"Decide which visible spans are safe to fold into summaries. Compress spans whose details have already been consumed or whose information density is low. Return one or more compress blocks in this single answer: each block becomes its own compress call, committed in the order you write them. Never compress the most recent turns or the current user request; they are not included in this probe.",
 	"",
 	"Do not call any tool. Answer in plain text using exactly this format, with no prose before the first block:",
 	"mNNNNN\u2013mMMMMM optional topic",
@@ -53,10 +53,10 @@ var openAIOverflowInstruction = strings.Join([]string{
 	"NEXT: mNNNNN",
 	"",
 	"Rules:",
-	"- Emit every compress block you want applied in this answer; do not wait for another probe.",
+	"- Emit every compress block you want committed in this answer; do not wait for another probe.",
 	"- This pass exists to make the transcript fit. Prefer a few large, coherent ranges over many small ones; folding 50k-200k tokens in one block is normal when the detail is consumed and the summary can stay compact.",
 	"- Do not fold a span if its summary would be nearly as long as the span. Leave that span raw and use NEXT.",
-	"- Blocks must not overlap, and each block is applied as a separate compress call in order.",
+	"- Blocks must not overlap, and each block is committed as a separate compress call in order.",
 	"- Use only refs from the 'Visible refs in this window' list at the end of this message. Tags elsewhere in the transcript may belong to already-compressed or protected messages and are NOT legal endpoints. Never use a cNNNNN summary ref in a range.",
 	"- A range may cover only never-compressed original messages. It must not include a summary, an already-folded message, or a decompressed view.",
 	"- A legal range is a contiguous run of that visible list: if the list skips a ref number, that gap is already compressed. Split the fold into separate blocks around the gap instead of spanning it.",
@@ -66,7 +66,7 @@ var openAIOverflowInstruction = strings.Join([]string{
 	"- Each summary must be self-contained and preserve decisions, numbers, file paths, errors, and constraints.",
 	"- You may return blocks, one NEXT line, both, or NONE. A NEXT-only answer is valid and is not a failure.",
 	"- NEXT must be a visible never-compressed original message ref later than the first message of this window. It must not point at a summary, the current window start, a message you folded, or the protected recent tail.",
-	"- Blocks are applied first. If NEXT is unusable, the answer is an ordinary probe failure after any blocks are applied.",
+	"- Blocks are committed first. If NEXT is unusable, the answer is an ordinary probe failure after any blocks are committed.",
 	"- If later history remains and nothing in this window is worth folding, return NEXT instead of NONE.",
 	"- NONE is only for a window that reaches the protected tail and has nothing worth folding.",
 }, "\n")
@@ -431,16 +431,16 @@ func visibleRefs(refs map[string]bool) string {
 }
 
 // applyOverflowCalls commits every compress call of one probe response as soon
-// as it arrives. Each call is validated and applied on its own: a rejected
+// as it arrives. Each call is validated and committed on its own: a rejected
 // range never discards folds that already succeeded, because a committed block
 // is immediately part of the compressed view the next probe renders. The
 // first rejection is returned so the model can correct the range, and a
-// partially applied response still counts as progress.
+// partially committed response still counts as progress.
 func (s *Server) applyOverflowCalls(ctx context.Context, turn *preparedTurn, refs map[string]bool, calls core.CompressCall) (int, error) {
 	if turn == nil || turn.Flat == nil {
 		return 0, fmt.Errorf("overflow: no flat session for this turn")
 	}
-	applied := 0
+	committed := 0
 	var firstErr error
 	for i, spec := range calls.Ranges {
 		end := spec.EndRef
@@ -466,16 +466,16 @@ func (s *Server) applyOverflowCalls(ctx context.Context, turn *preparedTurn, ref
 			}
 			continue
 		}
-		applied++
-		s.logf("[overflow] applied scope=%s call=%d/%d range=%s\u2013%s receipt=%s", turn.Scope, i+1, len(calls.Ranges), spec.StartRef, end, truncateForLog(receipt, 240))
+		committed++
+		s.logf("[overflow] committed scope=%s call=%d/%d range=%s\u2013%s receipt=%s", turn.Scope, i+1, len(calls.Ranges), spec.StartRef, end, truncateForLog(receipt, 240))
 		// Refresh the prepared view after every committed call. Callers also
-		// refresh after the batch, but this keeps a partially applied batch
+		// refresh after the batch, but this keeps a partially committed batch
 		// consistent if a later call is rejected.
 		if fresh := s.refreshPreparedTurn(turn); fresh != nil {
 			*turn = *fresh
 		}
 	}
-	return applied, firstErr
+	return committed, firstErr
 }
 
 // applyFlatOverflowCall commits one probe range against the flat ledger. The refs

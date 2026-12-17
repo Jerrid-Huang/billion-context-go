@@ -17,7 +17,7 @@ const (
 	// upstream is shared with live traffic, so this stays small on purpose.
 	overflowParallelProbes = 4
 	// overflowParallelProbeTimeout caps one chunk probe. Without it a stalled
-	// upstream call blocks the whole batch, because the batch is applied at once.
+	// upstream call blocks the whole batch, because the batch is committed at once.
 	overflowParallelProbeTimeout = 3 * time.Minute
 )
 
@@ -158,13 +158,13 @@ func (s *Server) applyOverflowWindowBatch(ctx context.Context, turn *preparedTur
 	if len(ranges) == 0 {
 		return 0, firstErr
 	}
-	applied, errs := turn.Flat.CompressRanges(ctx, ranges)
+	committed, errs := turn.Flat.CompressRanges(ctx, ranges)
 	for _, err := range errs {
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
-	return applied, firstErr
+	return committed, firstErr
 }
 
 // overflowMessageChars estimates one message's encoded size. The JSON encoder

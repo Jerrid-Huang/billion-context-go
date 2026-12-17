@@ -95,7 +95,7 @@ func (c *overflowCursor) wrap() {
 	*c = newOverflowCursor()
 }
 
-// advance validates a NEXT ref after any blocks have been applied. It requires
+// advance validates a NEXT ref after any blocks have been committed. It requires
 // the ref to have been visible in the probe and to still resolve to a later
 // message after folding.
 func (c *overflowCursor) advance(messages []core.CoreMessage, compressible []bool, visible map[string]bool, ref string) bool {

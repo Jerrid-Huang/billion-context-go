@@ -36,8 +36,7 @@ const (
 	// must not be posted at all. It enters emergency compression directly
 	// with an initial probe budget of 4M characters (half of the 8M
 	// failed-body budget passed to the overflow loop).
-	emergencyDirectTokenLimit  = 1_000_000
-	emergencyDirectFailedChars = 8_000_000
+	emergencyDirectFailedChars = 8 << 20
 )
 
 // emergencyFailedChars is the failed-body character count handed to the
@@ -48,10 +47,10 @@ func emergencyFailedChars(turn *preparedTurn) int {
 	if turn == nil {
 		return 1
 	}
-	if turn.TokenCount > emergencyDirectTokenLimit {
-		return emergencyDirectFailedChars
+	chars := turn.outboundTextBytes()
+	if chars > emergencyDirectFailedChars {
+		chars = emergencyDirectFailedChars
 	}
-	chars := turn.TokenCount * 4
 	if chars < 1 {
 		return 1
 	}
@@ -255,7 +254,7 @@ func (m *emergencyManager) busyAge(scope string) time.Duration {
 	return 0
 }
 
-type emergencyRun func(context.Context, *http.Request, *preparedTurn) (bool, error)
+type emergencyRun func(context.Context, *http.Request, *preparedTurn) (int, error)
 
 // startEmergency reserves a job and starts it with a request clone whose
 // context survives this handler. Every lane hands it deep-copied request
@@ -287,12 +286,12 @@ func (s *Server) startEmergency(r *http.Request, turn *preparedTurn, run emergen
 		}()
 		startedAt := time.Now()
 		s.logf("[emergency] start scope=%s lane=%s source=%d tokens=%d", turn.Scope, turn.Lane, len(cloned.Source), cloned.SourceTokens)
-		applied, err := run(ctx, request, cloned)
+		committed, err := run(ctx, request, cloned)
 		elapsed := time.Since(startedAt)
 		if err != nil {
-			s.logf("[emergency] done scope=%s lane=%s applied=%v elapsed=%s error=%v", turn.Scope, turn.Lane, applied, elapsed.Round(time.Millisecond), err)
+			s.logf("[emergency] done scope=%s lane=%s committed=%d elapsed=%s error=%v", turn.Scope, turn.Lane, committed, elapsed.Round(time.Millisecond), err)
 		} else {
-			s.logf("[emergency] done scope=%s lane=%s applied=%v elapsed=%s", turn.Scope, turn.Lane, applied, elapsed.Round(time.Millisecond))
+			s.logf("[emergency] done scope=%s lane=%s committed=%d elapsed=%s", turn.Scope, turn.Lane, committed, elapsed.Round(time.Millisecond))
 		}
 	}()
 	return true
@@ -438,9 +437,8 @@ func cloneRawStringMap(in map[string]jsonkit.RawMessage) map[string]jsonkit.RawM
 
 func (s *Server) startOpenAIEmergencyJob(r *http.Request, turn *preparedTurn, rawBody map[string]jsonkit.RawMessage, systemText string, failedChars int) bool {
 	body := cloneRawMap(rawBody)
-	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (bool, error) {
-		applied, err := s.foldOpenAI(request, cloned, body, systemText, failedChars)
-		return applied > 0, err
+	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (int, error) {
+		return s.foldOpenAI(request, cloned, body, systemText, failedChars)
 	})
 }
 
@@ -453,9 +451,8 @@ func (s *Server) startAnthropicEmergencyJob(r *http.Request, turn *preparedTurn,
 	body := cloneRawMap(rawBody)
 	systemCopy := cloneRaw(system)
 	cacheCopy := cloneRawStringMap(cacheControls)
-	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (bool, error) {
-		applied, err := s.anthropicFold(request, cloned, body, systemCopy, cacheCopy, failedChars)
-		return applied > 0, err
+	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (int, error) {
+		return s.anthropicFold(request, cloned, body, systemCopy, cacheCopy, failedChars)
 	})
 }
 
@@ -469,14 +466,13 @@ func (s *Server) startResponsesEmergencyJob(r *http.Request, turn *preparedTurn,
 	if err != nil {
 		return false, fmt.Errorf("encode responses emergency body: %w", err)
 	}
-	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (bool, error) {
+	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (int, error) {
 		req, body, decodeErr := responses.DecodeRequest(encoded)
 		if decodeErr != nil {
-			return false, fmt.Errorf("decode responses emergency body: %w", decodeErr)
+			return 0, fmt.Errorf("decode responses emergency body: %w", decodeErr)
 		}
 		projection := responses.ResponsesToCore(req)
-		applied, err := s.foldResponses(request, cloned, body, projection, failedChars)
-		return applied > 0, err
+		return s.foldResponses(request, cloned, body, projection, failedChars)
 	}), nil
 }
 
@@ -492,9 +488,8 @@ func (s *Server) triggerResponsesEmergency(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) startGoogleEmergencyJob(r *http.Request, turn *preparedTurn, rawBody map[string]jsonkit.RawMessage, model, clientSystem, staticSystem string, failedChars int) bool {
 	body := cloneRawMap(rawBody)
-	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (bool, error) {
-		applied, err := s.foldGoogle(request, cloned, body, model, clientSystem, staticSystem, failedChars)
-		return applied > 0, err
+	return s.startEmergency(r, turn, func(ctx context.Context, request *http.Request, cloned *preparedTurn) (int, error) {
+		return s.foldGoogle(request, cloned, body, model, clientSystem, staticSystem, failedChars)
 	})
 }
 

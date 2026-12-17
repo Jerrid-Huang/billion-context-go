@@ -181,7 +181,7 @@ function toolDefinition(ctx: DshPluginContext, origin: string, tool: GoProxyTool
 }
 
 /** Register every anthropic-wire manifest tool. A duplicate name (a
- *  re-applied context whose registrations are already live) is adopted
+ *  restored context whose registrations are already live) is adopted
  *  rather than treated as a failure that would retry forever. */
 function registerManifestTools(ctx: DshPluginContext, origin: string, manifest: GoProxyManifest): number {
   // Attach-only. Proxy mode owns the whole tool surface: the proxy injects the

@@ -18,13 +18,17 @@ import (
 // numbers already handed out. Decompress only appends a section for the next
 // upstream round; the ledger is not touched.
 type flatSession struct {
-	mu        sync.Mutex
-	source    []core.CoreMessage
-	sig       [32]byte
-	store     *flatStore
-	numbering *flatNumbering
-	view      flatView
-	appendix  []core.CoreMessage
+	mu             sync.Mutex
+	source         []core.CoreMessage
+	sig            [32]byte
+	store          *flatStore
+	table          unit.Table
+	unitTokens     []int
+	sourceTokens   int
+	numbering      *flatNumbering
+	view           flatView
+	appendix       []core.CoreMessage
+	appendixTokens int
 	// decompressed records the blocks the model already expanded by hand: their
 	// content is already at the end of the view, so the last-user message must
 	// not be appended a second time.
@@ -34,11 +38,7 @@ type flatSession struct {
 // flatSourceSignature identifies the input a session was built for. A request
 // keeps one session (and therefore one set of m/b numbers) across the whole
 // downstream request; the next request has a new source and gets a fresh one.
-func flatSourceSignature(source []core.CoreMessage) ([32]byte, error) {
-	table, err := unit.BuildTable(source)
-	if err != nil {
-		return [32]byte{}, fmt.Errorf("flat source: %w", err)
-	}
+func flatSourceSignature(table unit.Table) [32]byte {
 	digest := sha256.New()
 	for _, id := range table.IDs {
 		digest.Write([]byte(id))
@@ -46,18 +46,26 @@ func flatSourceSignature(source []core.CoreMessage) ([32]byte, error) {
 	}
 	var out [32]byte
 	copy(out[:], digest.Sum(nil))
-	return out, nil
+	return out
 }
 
-func newFlatSession(source []core.CoreMessage, store *flatStore) (*flatSession, error) {
-	sig, err := flatSourceSignature(source)
+func newFlatSession(source []core.CoreMessage, store *flatStore, billing string, imageCap int) (*flatSession, error) {
+	table, err := unit.BuildTable(source)
 	if err != nil {
 		return nil, err
 	}
+	unitTokens := unitTokensForSource(source, table, billing, imageCap)
+	sourceTokens := 0
+	for _, count := range unitTokens {
+		sourceTokens += count
+	}
 	session := &flatSession{
 		source:       source,
-		sig:          sig,
+		sig:          flatSourceSignature(table),
 		store:        store,
+		table:        table,
+		unitTokens:   unitTokens,
+		sourceTokens: sourceTokens,
 		numbering:    newFlatNumbering(),
 		decompressed: make(map[int]bool),
 	}
@@ -108,7 +116,7 @@ func (s *flatSession) renderLocked() error {
 		return fmt.Errorf("flat session: no ledger store")
 	}
 	ledger := flatledger.New(s.store.snapshot())
-	view, err := buildFlatViewClean(s.source, ledger, s.numbering)
+	view, err := buildFlatViewCleanTable(s.source, ledger, s.numbering, s.table, s.unitTokens)
 	if err != nil {
 		return err
 	}
@@ -117,6 +125,9 @@ func (s *flatSession) renderLocked() error {
 		view.Messages = append(view.Messages, message)
 		view.UnitOf = append(view.UnitOf, -1)
 		view.ElementAt = append(view.ElementAt, -1)
+	}
+	if len(s.appendix) > 0 {
+		view.ExtraTokens += s.appendixTokens
 	}
 	// A visible block that covers the last real user message would hide the
 	// current turn. Append that one message after the decompress sections so it
@@ -134,6 +145,9 @@ func (s *flatSession) renderLocked() error {
 				view.Messages = append(view.Messages, message)
 				view.UnitOf = append(view.UnitOf, -1)
 				view.ElementAt = append(view.ElementAt, -1)
+			}
+			if view.LastUserUnit >= 0 && view.LastUserUnit < len(view.UnitTokens) {
+				view.ExtraTokens += view.UnitTokens[view.LastUserUnit]
 			}
 			break
 		}
@@ -162,8 +176,11 @@ func (s *flatSession) Detached() *flatSession {
 	source := append([]core.CoreMessage{}, s.source...)
 	sig := s.sig
 	store := s.store
+	table := s.table
+	unitTokens := s.unitTokens
+	sourceTokens := s.sourceTokens
 	s.mu.Unlock()
-	clone := &flatSession{source: source, sig: sig, store: store, numbering: newFlatNumbering(), decompressed: make(map[int]bool)}
+	clone := &flatSession{source: source, sig: sig, store: store, table: table, unitTokens: unitTokens, sourceTokens: sourceTokens, numbering: newFlatNumbering(), decompressed: make(map[int]bool)}
 	if err := clone.renderLocked(); err != nil {
 		return nil
 	}
@@ -242,11 +259,11 @@ type flatOp struct {
 	Label    string // human label for receipts and logs
 }
 
-// flatOpResult reports one resolved op. Applied is false when Err explains why
+// flatOpResult reports one resolved op. Committed is false when Err explains why
 // (the model sees these as a short tail note, not as a tool result).
 type flatOpResult struct {
 	Op          flatOp
-	Applied     bool
+	Committed   bool
 	Err         error
 	BlockNumber int             // compress: bNN after re-render, -1 when nested
 	BlockID     flatledger.Hash // compress: the committed row id
@@ -264,16 +281,16 @@ func (s *flatSession) CompressRanges(ctx context.Context, ranges []flatRange) (i
 		ops = append(ops, flatOp{Kind: "compress", StartRef: r.StartRef, EndRef: r.EndRef, Summary: r.Summary})
 	}
 	results := s.ApplyOps(ctx, ops)
-	applied := 0
+	committed := 0
 	var errs []error
 	for _, result := range results {
-		if result.Applied {
-			applied++
+		if result.Committed {
+			committed++
 		} else if result.Err != nil {
 			errs = append(errs, result.Err)
 		}
 	}
-	return applied, errs
+	return committed, errs
 }
 
 // ApplyOps commits a round's tool calls against ONE snapshot of the view. Every
@@ -289,8 +306,8 @@ func (s *flatSession) ApplyOps(ctx context.Context, ops []flatOp) []flatOpResult
 	results := make([]flatOpResult, len(ops))
 	type span struct{ first, last int }
 	occupied := make([]span, 0, len(ops))
-	committed := make([]flatledger.Hash, len(ops))
-	applied := 0
+	committedIDs := make([]flatledger.Hash, len(ops))
+	committed := 0
 	for i, op := range ops {
 		results[i].Op = op
 		if op.Kind != "compress" {
@@ -345,10 +362,10 @@ func (s *flatSession) ApplyOps(ctx context.Context, ops []flatOp) []flatOpResult
 			continue
 		}
 		occupied = append(occupied, span{first: firstElement, last: lastElement})
-		committed[i] = block.ID()
-		results[i].BlockID = committed[i]
-		results[i].Applied = true
-		applied++
+		committedIDs[i] = block.ID()
+		results[i].BlockID = committedIDs[i]
+		results[i].Committed = true
+		committed++
 	}
 	killed := make(map[flatledger.Hash]bool, len(ops))
 	for i, op := range ops {
@@ -361,7 +378,7 @@ func (s *flatSession) ApplyOps(ctx context.Context, ops []flatOp) []flatOpResult
 			continue
 		}
 		if killed[block.ID()] {
-			results[i].Applied = true
+			results[i].Committed = true
 			continue
 		}
 		if err := s.store.setAlive(ctx, block.ID(), false); err != nil {
@@ -369,41 +386,42 @@ func (s *flatSession) ApplyOps(ctx context.Context, ops []flatOp) []flatOpResult
 			continue
 		}
 		killed[block.ID()] = true
-		results[i].Applied = true
-		applied++
+		results[i].Committed = true
+		committed++
 	}
 	for i, op := range ops {
 		if op.Kind != "decompress" {
 			continue
 		}
-		section, err := flatDecompressSection(view, op.Number)
+		section, tokens, err := flatDecompressSection(view, op.Number)
 		if err != nil {
 			results[i].Err = err
 			continue
 		}
 		s.decompressed[op.Number] = true
 		s.appendix = append(s.appendix, section...)
-		results[i].Applied = true
-		applied++
+		s.appendixTokens += tokens
+		results[i].Committed = true
+		committed++
 	}
-	if applied > 0 {
+	if committed > 0 {
 		if err := s.renderLocked(); err != nil {
 			for i := range results {
-				if results[i].Applied {
+				if results[i].Committed {
 					results[i].Err = err
-					results[i].Applied = false
+					results[i].Committed = false
 				}
 			}
 			return results
 		}
 	}
 	for i := range results {
-		if !results[i].Applied || results[i].Op.Kind != "compress" {
+		if !results[i].Committed || results[i].Op.Kind != "compress" {
 			continue
 		}
 		results[i].BlockNumber = -1
 		for _, entry := range s.view.Blocks {
-			if entry.Block.ID() == committed[i] {
+			if entry.Block.ID() == committedIDs[i] {
 				results[i].BlockNumber = entry.Number
 				break
 			}
@@ -417,12 +435,13 @@ func (s *flatSession) ApplyOps(ctx context.Context, ops []flatOp) []flatOpResult
 func (s *flatSession) Decompress(number int) (string, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	section, err := flatDecompressSection(s.view, number)
+	section, tokens, err := flatDecompressSection(s.view, number)
 	if err != nil {
 		return "", 0, err
 	}
 	s.decompressed[number] = true
 	s.appendix = append(s.appendix, section...)
+	s.appendixTokens += tokens
 	if err := s.renderLocked(); err != nil {
 		return "", 0, err
 	}

@@ -29,13 +29,6 @@ const (
 	messagesPath     = "/v1/messages"
 	maxRequestBody   = 100 << 20
 	defaultMaxRounds = 10
-	// defaultContextLimit is the window used when neither the host plugin nor
-	// an operator setting names one: 256K tokens, the same target the tail note
-	// asks the model to stay under.
-	defaultContextLimit = 262144
-	// defaultOutputHeadroomMaxPct caps the output reservation at a quarter of
-	// the window (compress.outputHeadroomMaxPct, #896).
-	defaultOutputHeadroomMaxPct = 0.25
 )
 
 // StatsStore persists process-wide counters.
@@ -94,36 +87,34 @@ type Options struct {
 // Server is the shared compression pipeline. Wire packages only extract
 // messages from a request and render the compressed result back.
 type Server struct {
-	config       core.Config
-	client       *http.Client
-	logf         func(format string, args ...any)
-	logs         *LogBuffer
-	maxRounds    int
-	staticSystem string
-	headroomCap  float64
-	// modelContextLimit is this process's default denominator; configured says
-	// an operator chose it, so it outranks the built-in model table.
-	modelContextLimit           int
-	modelContextLimitConfigured bool
-	acpNames                    map[string]struct{}
-	images                      *media.Engine
-	imageBilling                string
-	imageTokenCap               int
-	upstreamHealth              *upstreamHealth
-	flatStore                   *flatStore
-	contextUsage                bool
-	stats                       *statsCounters
-	statsStore                  StatsStore
-	statsDirty                  chan struct{}
-	statsStop                   chan struct{}
-	statsDone                   chan struct{}
-	statsCloseOnce              sync.Once
-	asyncEmergency              bool
-	emergency                   *emergencyManager
-	dumpScope                   string
-	dumpPath                    string
-	dumpMu                      sync.Mutex
-	dumped                      bool
+	config                   core.Config
+	client                   *http.Client
+	logf                     func(format string, args ...any)
+	logs                     *LogBuffer
+	maxRounds                int
+	staticSystem             string
+	biliSystemTokens         int
+	biliSystemBoundaryTokens int
+	biliToolsTokens          map[string]int
+	acpNames                 map[string]struct{}
+	images                   *media.Engine
+	imageBilling             string
+	imageTokenCap            int
+	upstreamHealth           *upstreamHealth
+	flatStore                *flatStore
+	contextUsage             bool
+	stats                    *statsCounters
+	statsStore               StatsStore
+	statsDirty               chan struct{}
+	statsStop                chan struct{}
+	statsDone                chan struct{}
+	statsCloseOnce           sync.Once
+	asyncEmergency           bool
+	emergency                *emergencyManager
+	dumpScope                string
+	dumpPath                 string
+	dumpMu                   sync.Mutex
+	dumped                   bool
 	// agentMode and agentRetention back the agent-mode ACP endpoint; retained
 	// holds at most one finished request view per conversation scope. The mode is
 	// atomic because /__bili/mode switches it while lanes are serving.
@@ -155,15 +146,6 @@ type Server struct {
 // New validates opts and builds a Server.
 func New(opts Options) (*Server, error) {
 	config := opts.Config
-	limit := opts.ModelContextLimit
-	if limit <= 0 {
-		limit = config.ModelContextLimit
-	}
-	if limit <= 0 {
-		limit = defaultContextLimit
-	}
-	config.ModelContextLimit = limit
-
 	client := opts.Client
 	if client == nil {
 		client = http.DefaultClient
@@ -198,9 +180,31 @@ func New(opts Options) (*Server, error) {
 		timestamps = *opts.MessageTimestamps
 	}
 	static := marker.DecoratePrompt(acp.PromptFor(timestamps))
-	headroomCap := opts.OutputHeadroomMaxPct
-	if headroomCap <= 0 || headroomCap > 1 {
-		headroomCap = defaultOutputHeadroomMaxPct
+	biliToolsTokens := make(map[string]int, 8)
+	for protocol, declarations := range map[string]func(string) []any{
+		"anthropic": acp.AnthropicFor,
+		"openai":    acp.OpenAIFor,
+		"responses": acp.ResponsesFor,
+		"google":    acp.GoogleFor,
+	} {
+		for _, mode := range []string{"", "exempt"} {
+			var b strings.Builder
+			if protocol == "google" {
+				encoded, err := jsonkit.Marshal(map[string]any{"functionDeclarations": declarations(mode)})
+				if err == nil {
+					b.Write(encoded)
+				}
+			} else {
+				for _, declaration := range declarations(mode) {
+					encoded, err := jsonkit.Marshal(declaration)
+					if err != nil {
+						continue
+					}
+					b.Write(encoded)
+				}
+			}
+			biliToolsTokens[protocol+":"+mode] = tokenize.CachedCountTokens(b.String())
+		}
 	}
 	agentRetention := opts.AgentRetention
 	if agentRetention <= 0 {
@@ -211,26 +215,26 @@ func New(opts Options) (*Server, error) {
 		target = contextUsageTargetTokens
 	}
 	server := &Server{
-		settingsPath:                opts.SettingsPath,
-		config:                      config,
-		client:                      client,
-		logf:                        logf,
-		logs:                        opts.Logs,
-		maxRounds:                   maxRounds,
-		staticSystem:                static,
-		headroomCap:                 headroomCap,
-		modelContextLimit:           limit,
-		modelContextLimitConfigured: opts.ModelContextLimitSet,
-		acpNames:                    names,
-		images:                      images,
-		imageBilling:                billing,
-		imageTokenCap:               imageTokenCap,
-		upstreamHealth:              newUpstreamHealth(logf),
-		asyncEmergency:              opts.AsyncEmergencyCompression == nil || *opts.AsyncEmergencyCompression,
-		dumpScope:                   strings.TrimSpace(os.Getenv("BILI_DUMP_SCOPE")),
-		dumpPath:                    strings.TrimSpace(os.Getenv("BILI_DUMP_FILE")),
-		stats:                       newStatsCounters(opts.Stats),
-		statsStore:                  opts.StatsStore,
+		settingsPath:             opts.SettingsPath,
+		config:                   config,
+		client:                   client,
+		logf:                     logf,
+		logs:                     opts.Logs,
+		maxRounds:                maxRounds,
+		staticSystem:             static,
+		biliSystemTokens:         tokenize.CachedCountTokens(static + SystemBoundaryNote),
+		biliSystemBoundaryTokens: tokenize.CachedCountTokens(static + "\n\n" + marker.GenerationBoundaryNote + SystemBoundaryNote),
+		biliToolsTokens:          biliToolsTokens,
+		acpNames:                 names,
+		images:                   images,
+		imageBilling:             billing,
+		imageTokenCap:            imageTokenCap,
+		upstreamHealth:           newUpstreamHealth(logf),
+		asyncEmergency:           opts.AsyncEmergencyCompression == nil || *opts.AsyncEmergencyCompression,
+		dumpScope:                strings.TrimSpace(os.Getenv("BILI_DUMP_SCOPE")),
+		dumpPath:                 strings.TrimSpace(os.Getenv("BILI_DUMP_FILE")),
+		stats:                    newStatsCounters(opts.Stats),
+		statsStore:               opts.StatsStore,
 	}
 	server.agentMode.Store(opts.AgentMode)
 	server.agentRetentionNS.Store(int64(agentRetention))
@@ -359,36 +363,14 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	system := anthropic.ExtractSystem(req)
 	flat := anthropic.AnthropicToCore(req)
-	normalized := normalizeMessages(flat.Msgs)
-	textTokens := normalized.MessageTokens + countTurnTokens(nil, system, req.Tools)
-	tokenCount := textTokens + s.imageTokenCost("anthropic", body, normalized.HasImages)
+	restoreOutputBudget(r, req.Model, rawBody)
 	markCore(r)
 
-	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), s.judgeContextLimitFor(r, req.Model, rawBody), flat.Msgs, tokenCount)
+	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
 	markPrepared(r)
 	turn.PluginMode = s.pluginModeFromRequest(r)
+	turn.BiliFixedTokens = s.biliFixedTokens(flat.Msgs, "anthropic", noteModeFromRawTools(req.Tools), turn.PluginMode)
 	s.serveTurn(w, r, req, rawBody, system, flat.CacheControls, turn)
-}
-
-func countTurnTokens(messages []core.CoreMessage, system string, tools []jsonkit.RawMessage) int {
-	total := 0
-	for _, message := range messages {
-		total += countMessageTokens(message)
-	}
-	total += tokenize.CachedCountTokens(system)
-	parts := make([]string, 0, len(tools))
-	for _, tool := range tools {
-		parts = append(parts, string(tool))
-	}
-	total += tokenize.CachedCountTokens(strings.Join(parts, ""))
-	return total
-}
-
-func (s *Server) imageTokenCost(protocol string, body []byte, hasImages bool) int {
-	if !hasImages {
-		return 0
-	}
-	return imgtokens.TokensInRawBody(protocol, body, imgtokens.ResolveBilling(s.imageBilling), s.imageTokenCap)
 }
 
 func writeError(w http.ResponseWriter, status int, kind, message string) {

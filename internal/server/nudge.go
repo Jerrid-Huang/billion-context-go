@@ -25,12 +25,8 @@ func (s *Server) nudgeText(turn *preparedTurn) string {
 	}
 	newest := fmt.Sprintf("m%05d", len(view.RefAt)-1)
 	var b strings.Builder
-	usage := ""
-	if turn.ContextLimit > 0 {
-		usage = fmt.Sprintf(" / %s tokens (%d%%)", formatTokenCount(turn.ContextLimit), turn.TokenCount*100/turn.ContextLimit)
-	}
-	fmt.Fprintf(&b, "[Context usage: ~%s%s. Target: keep the input under ~%s tokens.]\n\n",
-		formatTokenCount(turn.TokenCount), usage, formatTokenCount(s.contextTargetK()))
+	fmt.Fprintf(&b, "[Context usage: ~%s tokens. Target: keep the input under ~%s tokens.]\n\n",
+		formatTokenCount(turn.TokenCount), formatTokenCount(s.contextTargetK()))
 	b.WriteString("This is an efficiency nudge to compress early and keep context lean \u2014 not an overflow warning. A separate, stronger alert will appear if the context is actually full.\n\n")
 	b.WriteString(compressionPhilosophy)
 	b.WriteString("\n\nFoldable: any interval of the visible conversation is foldable \u2014 from any mNNNNN unit to any later mNNNNN unit, and a bNN summary may be an endpoint too. The newest visible unit (")

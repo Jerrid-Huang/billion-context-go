@@ -40,9 +40,29 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 	}
 	batches := 0
 	failures := 0
-	applied := 0
+	committed := 0
 	feedback := ""
 	s.logf("[overflow] trigger scope=%s failed_body_chars=%d initial_l=%d lane=%s", turn.Scope, failedBodyChars, l, lane.name)
+	confirmFull := func() (bool, error) {
+		answer := s.probeFullContext(r, turn, lane, feedback)
+		if answer.err != nil {
+			return false, answer.err
+		}
+		if len(answer.calls.Ranges) == 0 {
+			s.logf("[overflow] done scope=%s batches=%d reason=probe-full-context lane=%s", turn.Scope, batches, lane.name)
+			return true, nil
+		}
+		committedNow, applyErr := s.applyOverflowWindowBatch(r.Context(), turn, []overflowWindowAnswer{answer})
+		if committedNow > 0 {
+			committed += committedNow
+			*turn = *s.refreshPreparedTurn(turn)
+			return false, nil
+		}
+		if applyErr != nil {
+			return false, applyErr
+		}
+		return false, fmt.Errorf("overflow: full-context probe returned ranges that did not commit")
+	}
 	for {
 		end := turn.ProtectedAt
 		if end > len(turn.Messages) {
@@ -53,28 +73,37 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 			start++
 		}
 		if start >= end || nextCompressible(turn.Compressible, start) >= end {
-			if applied > 0 {
-				s.logf("[overflow] done scope=%s batches=%d reason=all-compressed lane=%s", turn.Scope, batches, lane.name)
-				return applied, nil
+			stop, err := confirmFull()
+			if stop {
+				return committed, nil
 			}
-			return 0, fmt.Errorf("overflow: no compressible messages before the protected tail")
+			if err != nil {
+				return committed, err
+			}
+			continue
 		}
 		maxCount := safeMessagePrefix(turn.Messages, start, end, end)
 		if maxCount <= start {
-			if applied > 0 {
-				s.logf("[overflow] done scope=%s batches=%d reason=all-compressed lane=%s", turn.Scope, batches, lane.name)
-				return applied, nil
+			stop, err := confirmFull()
+			if stop {
+				return committed, nil
 			}
-			return 0, fmt.Errorf("overflow: no compressible messages before the protected tail")
+			if err != nil {
+				return committed, err
+			}
+			continue
 		}
 		budget := overflowChunkBudget(l)
 		windows := splitOverflowWindows(turn.Messages, turn.Compressible, start, maxCount, budget, 0)
 		if len(windows) == 0 {
-			if applied > 0 {
-				s.logf("[overflow] done scope=%s batches=%d reason=all-compressed lane=%s", turn.Scope, batches, lane.name)
-				return applied, nil
+			stop, err := confirmFull()
+			if stop {
+				return committed, nil
 			}
-			return 0, fmt.Errorf("overflow: no compressible windows before the protected tail")
+			if err != nil {
+				return committed, err
+			}
+			continue
 		}
 		batches++
 		s.logf("[overflow] batch scope=%s n=%d windows=%d window=%d..%d l=%d char_budget=%d lane=%s", turn.Scope, batches, len(windows), start, maxCount, l, budget, lane.name)
@@ -106,21 +135,21 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 			}
 			s.logf("[overflow] probe-failed scope=%s n=%d window=%d..%d l=%d err=%v lane=%s", turn.Scope, batches, answer.window.start, answer.window.count, l, answer.err, lane.name)
 		}
-		appliedNow, applyErr := s.applyOverflowWindowBatch(r.Context(), turn, answers)
+		committedNow, applyErr := s.applyOverflowWindowBatch(r.Context(), turn, answers)
 		if applyErr != nil {
 			ordinaryFailed = true
 			if failureErr == nil {
 				failureErr = applyErr
 			}
-			s.logf("[overflow] invalid scope=%s n=%d applied=%d err=%v lane=%s", turn.Scope, batches, appliedNow, applyErr, lane.name)
+			s.logf("[overflow] invalid scope=%s n=%d committed=%d err=%v lane=%s", turn.Scope, batches, committedNow, applyErr, lane.name)
 		}
-		if appliedNow > 0 {
-			applied += appliedNow
+		if committedNow > 0 {
+			committed += committedNow
 			failures = 0
 			*turn = *s.refreshPreparedTurn(turn)
 		}
 		if terminalErr != nil {
-			return applied, terminalErr
+			return committed, terminalErr
 		}
 		if budgetTooSmall && !ordinaryFailed && !contextOverflow {
 			feedback = ""
@@ -128,16 +157,16 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 			continue
 		}
 		if contextOverflow {
-			if ordinaryFailed && appliedNow == 0 {
+			if ordinaryFailed && committedNow == 0 {
 				failures++
 				if failures >= overflowFailureLimit {
 					reason := "batch failed"
 					if failureErr != nil {
 						reason = failureErr.Error()
 					}
-					return applied, fmt.Errorf("overflow: %d consecutive failures (last: %s)", failures, reason)
+					return committed, fmt.Errorf("overflow: %d consecutive failures (last: %s)", failures, reason)
 				}
-			} else if appliedNow > 0 {
+			} else if committedNow > 0 {
 				failures = 0
 			}
 			l = shrinkOverflowBudget(l)
@@ -149,14 +178,14 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 			continue
 		}
 		if ordinaryFailed {
-			if appliedNow == 0 {
+			if committedNow == 0 {
 				failures++
 				if failures >= overflowFailureLimit {
 					reason := "batch failed"
 					if failureErr != nil {
 						reason = failureErr.Error()
 					}
-					return applied, fmt.Errorf("overflow: %d consecutive failures (last: %s)", failures, reason)
+					return committed, fmt.Errorf("overflow: %d consecutive failures (last: %s)", failures, reason)
 				}
 			} else {
 				failures = 0
@@ -170,12 +199,63 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 		}
 		failures = 0
 		feedback = ""
-		if appliedNow == 0 {
-			s.logf("[overflow] done scope=%s batches=%d reason=model-saw-all lane=%s", turn.Scope, batches, lane.name)
-			return applied, nil
+		if committedNow == 0 {
+			stop, confirmErr := confirmFull()
+			if stop {
+				return committed, nil
+			}
+			if confirmErr != nil {
+				return committed, confirmErr
+			}
+			continue
 		}
 		l = growOverflowBudget(l, l*2)
 	}
+}
+
+// probeFullContext sends the entire current context as the final normal check.
+// The emergency loop stops only when this full-context probe is accepted with no
+// further compress ranges.
+func (s *Server) probeFullContext(r *http.Request, turn *preparedTurn, lane foldLane, feedback string) overflowWindowAnswer {
+	if turn == nil {
+		return overflowWindowAnswer{err: fmt.Errorf("overflow: no turn for full-context probe")}
+	}
+	answer := overflowWindowAnswer{window: overflowWindow{start: 0, count: len(turn.Messages)}}
+	count := len(turn.Messages)
+	body, err := lane.full(turn, 0, count, feedback)
+	if err != nil {
+		answer.err = err
+		return answer
+	}
+	answer.window.refs = overflowVisibleRefs(turn.Messages, turn.Compressible, 0, count)
+	status, respBody, err := lane.post(r, body)
+	if err != nil {
+		answer.err = fmt.Errorf("probe transport: %w", err)
+		return answer
+	}
+	if status < 200 || status >= 300 {
+		if isContextOverflow(status, respBody) {
+			answer.err = fmt.Errorf("%w: status %d", errProbeContextOverflow, status)
+		} else if terminalProbeStatus(status, respBody) {
+			answer.err = fmt.Errorf("%w: probe status %d: %s", errProbeTerminal, status, truncateForLog(string(respBody), 300))
+		} else {
+			answer.err = fmt.Errorf("probe status %d: %s", status, truncateForLog(string(respBody), 300))
+		}
+		return answer
+	}
+	text, err := lane.answer(respBody)
+	if err != nil {
+		answer.err = fmt.Errorf("decode probe: %w", err)
+		return answer
+	}
+	parsed, err := parseOverflowAnswer(text)
+	if err != nil {
+		answer.err = err
+		return answer
+	}
+	answer.calls = parsed.Calls
+	answer.nextErr = parsed.NextErr
+	return answer
 }
 
 // shrinkOverflowBudget halves the per-request window after a failed batch.
