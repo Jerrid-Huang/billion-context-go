@@ -20,7 +20,7 @@ import (
 )
 
 // Version is reported by the CLI and the health endpoint.
-const Version = "0.1.0-go"
+const Version = "0.1.1"
 
 // Options configures the proxy server.
 type Options struct {

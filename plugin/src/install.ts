@@ -54,9 +54,9 @@ function distFile(...segments: string[]): string {
 function packageVersion(): string {
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(packageRoot(), "package.json"), "utf8")) as { version?: unknown };
-    return typeof parsed.version === "string" ? parsed.version : "0.1.0";
+    return typeof parsed.version === "string" ? parsed.version : "0.1.1";
   } catch {
-    return "0.1.0";
+    return "0.1.1";
   }
 }
 

@@ -9,7 +9,7 @@ import (
 )
 
 // serverVersion is reported by the management endpoints.
-const serverVersion = "0.1.0-go"
+const serverVersion = "0.1.1"
 
 // ServeManagement routes the process-level management surface.
 func (s *Server) ServeManagement(w http.ResponseWriter, r *http.Request) {

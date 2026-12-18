@@ -24,7 +24,7 @@ import type { ForwardToolRequest, GoProxyTool } from "./protocol.js";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_SERVER_NAME = "billion-context-go";
-export const MCP_SERVER_VERSION = "0.1.0";
+export const MCP_SERVER_VERSION = "0.1.1";
 export const DEFAULT_MANIFEST_WAIT_MS = 15_000;
 
 const LOG_PREFIX = "[billion-context-go-mcp]";

@@ -1,6 +1,6 @@
 {
   "name": "billion-context-go-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Thin harness plugins for the Go billion-context proxy: attach-only, no proxy spawning.",

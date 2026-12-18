@@ -24,7 +24,7 @@ const (
 	// there is no fork endpoint in the Go store).
 	pluginProtocolVersion = 2
 	// pluginManifestVersion is what hosts compare before attaching. It reports
-	// the wire-compatible reference version (not this build's 0.1.0-go) so an
+	// the wire-compatible reference version (not this build's 0.1.1) so an
 	// explicit attach target is adopted instead of rotated out; the "go"
 	// commit makes parseSemVer fail, which fetchProxyVersion treats as
 	// "attach" (src/agent/shared.ts).
