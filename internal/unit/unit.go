@@ -447,20 +447,35 @@ func messageContentSegments(m core.CoreMessage) []contentSegment {
 		if m.ContentType == core.ContentToolResult && isPlaceholderToolResult(m) {
 			return nil
 		}
-		out := make([]contentSegment, 0, len(m.ContentParts))
+		// ContentParts with image segments preserve the explicit text/image
+		// order. A text-only ContentParts list must canonicalize exactly like
+		// the same tool result arriving as a plain string: one concatenated text
+		// segment, with the same handle/media fallbacks. Otherwise the
+		// Messages tool_result content array and OpenAI's string content hash
+		// differently while carrying identical bytes.
+		hasImage := false
 		for _, part := range m.ContentParts {
-			switch part.Kind {
-			case core.ContentPartText:
-				if part.Text != "" {
-					out = append(out, contentSegment{text: part.Text})
-				}
-			case core.ContentPartImage:
-				if part.ImageSeed != "" {
-					out = append(out, contentSegment{image: true, seed: part.ImageSeed})
-				}
+			if part.Kind == core.ContentPartImage {
+				hasImage = true
+				break
 			}
 		}
-		return out
+		if hasImage {
+			out := make([]contentSegment, 0, len(m.ContentParts))
+			for _, part := range m.ContentParts {
+				switch part.Kind {
+				case core.ContentPartText:
+					if part.Text != "" {
+						out = append(out, contentSegment{text: part.Text})
+					}
+				case core.ContentPartImage:
+					if part.ImageSeed != "" {
+						out = append(out, contentSegment{image: true, seed: part.ImageSeed})
+					}
+				}
+			}
+			return out
+		}
 	}
 	text := unitText(m)
 	if m.ContentType == core.ContentToolResult {
@@ -598,7 +613,9 @@ func mediaSeeds(m core.CoreMessage) []string {
 		seeds = append(seeds, m.MediaRefs...)
 	}
 	if len(seeds) == 0 && strings.Contains(m.TextBody(), "sha256:") {
-		seeds = append(seeds, imageDigestRE.FindAllString(m.TextBody(), -1)...)
+		for _, handle := range imageHandleRE.FindAllStringSubmatch(m.TextBody(), -1) {
+			seeds = append(seeds, handle[2])
+		}
 	}
 	return seeds
 }

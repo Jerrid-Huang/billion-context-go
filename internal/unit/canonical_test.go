@@ -278,4 +278,35 @@ func TestConsecutiveUserMergeStopsAtTool(t *testing.T) {
 	}
 }
 
+func TestTextOnlyToolResultContentPartsMatchPlainString(t *testing.T) {
+	args := `{"cmd":"echo ok"}`
+	callID := "call1"
+	name := "run_code"
+	text := "package unit\nconst digest = \"sha256:56204ccd9f2b5c1e4a7d3b8f6e2a1c0d5b9f8e7a6c5d4b3a2f1e0d9c8b7a6f5e\"\n"
+	makeConversation := func(parts []core.ContentPart) []core.CoreMessage {
+		result := core.CoreMessage{ID: "res", Role: core.RoleTool, ContentType: core.ContentToolResult, Text: &text, ToolCallID: &callID, ContentParts: parts}
+		return []core.CoreMessage{
+			{ID: "call", Role: core.RoleAssistant, ContentType: core.ContentToolCall, Text: &args, ToolName: &name, ToolCallID: &callID},
+			result,
+		}
+	}
+	plain := canonicalIDs(t, makeConversation(nil))
+	withParts := canonicalIDs(t, makeConversation([]core.ContentPart{{Kind: core.ContentPartText, Text: text}}))
+	canonicalSame(t, "text-only tool result content parts", plain, withParts)
+
+	multi := "hello\nworld"
+	multiPlain := []core.CoreMessage{
+		{ID: "call", Role: core.RoleAssistant, ContentType: core.ContentToolCall, Text: &args, ToolName: &name, ToolCallID: &callID},
+		{ID: "res", Role: core.RoleTool, ContentType: core.ContentToolResult, Text: &multi, ToolCallID: &callID},
+	}
+	multiParts := []core.CoreMessage{
+		{ID: "call", Role: core.RoleAssistant, ContentType: core.ContentToolCall, Text: &args, ToolName: &name, ToolCallID: &callID},
+		{ID: "res", Role: core.RoleTool, ContentType: core.ContentToolResult, Text: &multi, ToolCallID: &callID, ContentParts: []core.ContentPart{
+			{Kind: core.ContentPartText, Text: "hello"},
+			{Kind: core.ContentPartText, Text: "world"},
+		}},
+	}
+	canonicalSame(t, "multi-part text-only tool result", canonicalIDs(t, multiPlain), canonicalIDs(t, multiParts))
+}
+
 func unitStr(value string) *string { return &value }

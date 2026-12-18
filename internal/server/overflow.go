@@ -81,6 +81,21 @@ func isContextOverflow(status int, body []byte) bool {
 		return false
 	}
 	text := strings.ToLower(string(body))
+	// Quota, budget, rate-limit and account failures can say "exceed" or
+	// "token" without being a context-length rejection. Never turn them into
+	// emergency compression.
+	for _, needle := range []string{
+		"budget_exceeded", "exceededbudget", "exceeded budget", "budget exceeded", "over budget",
+		"quota", "rate limit", "rate_limit", "too many requests",
+		"insufficient balance", "insufficient_balance", "billing", "payment", "credit balance",
+		"refresh token", "revoked", "sign-in", "sign in", "unauthorized", "authentication",
+		"invalid api key", "switched off", "not served", "model not found", "model_not_found",
+		"overloaded", "temporarily unavailable",
+	} {
+		if strings.Contains(text, needle) {
+			return false
+		}
+	}
 	for _, needle := range []string{
 		// Broad English word stems: providers phrase length errors very
 		// differently, so any exceed/token/long/length signal is actionable.
