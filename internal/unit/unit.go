@@ -267,11 +267,16 @@ func buildUnits(messages []core.CoreMessage) ([]Unit, [][]int, error) {
 			segmentHadNonSystem = false
 		default:
 			if m.Role == core.RoleUser {
+				// Consecutive user messages are one canonical unit even when a
+				// protocol split them across wire messages. WireIndex describes
+				// transport grouping only: the Messages serializer joins adjacent
+				// same-role messages into one wire message while OpenAI-compatible
+				// lanes keep them separate. Merging by role keeps both unit
+				// sequences identical.
 				if m.ContentType == core.ContentText && lastAssistantSide < 0 && len(units) > 0 {
 					prev := len(units) - 1
 					pm := units[prev].Message
-					if units[prev].Kind == KindMessage && pm.Role == core.RoleUser && pm.ContentType == core.ContentText &&
-						pm.WireIndex != nil && m.WireIndex != nil && *pm.WireIndex == *m.WireIndex {
+					if units[prev].Kind == KindMessage && pm.Role == core.RoleUser && pm.ContentType == core.ContentText {
 						for _, source := range pending {
 							appendToUnit(prev, source.at)
 						}

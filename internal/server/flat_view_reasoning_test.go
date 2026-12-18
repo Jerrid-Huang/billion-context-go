@@ -83,8 +83,8 @@ func TestFlatViewRepresentsReasoningOnlyAndEmptySegments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(withReasoning.Elements) != len(withoutReasoning.Elements) || len(withReasoning.Elements) != 3 {
-		t.Fatalf("elements = %d and %d, want 3 each", len(withReasoning.Elements), len(withoutReasoning.Elements))
+	if len(withReasoning.Elements) != len(withoutReasoning.Elements) || len(withReasoning.Elements) != 1 {
+		t.Fatalf("elements = %d and %d, want 1 each", len(withReasoning.Elements), len(withoutReasoning.Elements))
 	}
 	for i := range withReasoning.Elements {
 		if withReasoning.Elements[i] != withoutReasoning.Elements[i] {

@@ -236,4 +236,46 @@ func TestUserAndToolContentSegmentsShareOrderedHash(t *testing.T) {
 	}
 }
 
+func TestConsecutiveUserMessagesMergeAcrossWireIndices(t *testing.T) {
+	wireA, wireB := 0, 1
+	separate := []core.CoreMessage{
+		{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("hello"), RenderHints: core.RenderHints{WireIndex: &wireA}},
+		{ID: "u2", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("world"), RenderHints: core.RenderHints{WireIndex: &wireB}},
+	}
+	merged := []core.CoreMessage{
+		{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("hello"), RenderHints: core.RenderHints{WireIndex: &wireA}},
+		{ID: "u2", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("world"), RenderHints: core.RenderHints{WireIndex: &wireA}},
+	}
+	canonicalSame(t, "consecutive user wire grouping", canonicalIDs(t, separate), canonicalIDs(t, merged))
+	table, err := BuildTable(separate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if table.Len() != 1 {
+		t.Fatalf("consecutive user units = %d, want 1", table.Len())
+	}
+	if got := table.Messages(0); len(got) != 2 || got[0] != 0 || got[1] != 1 {
+		t.Fatalf("consecutive user sources = %v, want [0 1]", got)
+	}
+}
+
+func TestConsecutiveUserMergeStopsAtTool(t *testing.T) {
+	args := `{}`
+	callID := "call1"
+	name := "bash"
+	result := ""
+	table, err := BuildTable([]core.CoreMessage{
+		{ID: "u1", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("before")},
+		{ID: "call", Role: core.RoleAssistant, ContentType: core.ContentToolCall, Text: &args, ToolName: &name, ToolCallID: &callID},
+		{ID: "res", Role: core.RoleTool, ContentType: core.ContentToolResult, Text: &result, ToolCallID: &callID},
+		{ID: "u2", Role: core.RoleUser, ContentType: core.ContentText, Text: unitStr("after")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if table.Len() != 3 {
+		t.Fatalf("tool boundary units = %d, want 3", table.Len())
+	}
+}
+
 func unitStr(value string) *string { return &value }

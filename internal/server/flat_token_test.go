@@ -32,22 +32,23 @@ func TestUnitTokensCacheInlineImageCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if table.Len() != 1 {
+		t.Fatalf("consecutive user text/image units = %d, want 1", table.Len())
+	}
 	tokens := unitTokensForSource(messages, table, imgtokens.BillingPixels, 0)
 	if len(tokens) != table.Len() {
 		t.Fatalf("unit tokens = %d, want %d", len(tokens), table.Len())
 	}
-	if want := tokenize.CachedCountTokens("look at this"); tokens[table.UnitOf[0]] < want {
-		t.Fatalf("text unit tokens = %d, want at least %d", tokens[table.UnitOf[0]], want)
-	}
+	wantText := tokenize.CachedCountTokens("look at this")
 	wantImage := tokenize.CachedCountTokens("") + imgtokens.Base64ImageCost(image, imgtokens.BillingPixels, 0)
-	if got := tokens[table.UnitOf[1]]; got != wantImage {
-		t.Fatalf("image unit tokens = %d, want %d", got, wantImage)
+	if got, want := tokens[table.UnitOf[0]], wantText+wantImage; got != want {
+		t.Fatalf("merged user unit tokens = %d, want %d", got, want)
 	}
 	session, err := newFlatSession(messages, newFlatStore(nil, nil), imgtokens.BillingPixels, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := session.sourceTokens, tokens[table.UnitOf[0]]+tokens[table.UnitOf[1]]; got != want {
+	if got, want := session.sourceTokens, tokens[table.UnitOf[0]]; got != want {
 		t.Fatalf("source tokens = %d, want %d", got, want)
 	}
 }
