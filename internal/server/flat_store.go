@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"sync"
 
 	"billioncontext/internal/flatledger"
@@ -47,9 +49,23 @@ func (f *flatStore) load(blocks []flatledger.Block) {
 func (f *flatStore) snapshot() []flatledger.Block {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	out := make([]flatledger.Block, 0, len(f.blocks))
+	type row struct {
+		id    flatledger.Hash
+		block flatledger.Block
+	}
+	rows := make([]row, 0, len(f.blocks))
 	for _, block := range f.blocks {
-		out = append(out, block)
+		rows = append(rows, row{id: block.ID(), block: block})
+	}
+	// Map iteration order is randomized. Sorting by block id gives every
+	// render the same candidate order (including when legacy rows share an
+	// ending), so matching and TokenCount are deterministic across refreshes.
+	sort.Slice(rows, func(i, j int) bool {
+		return bytes.Compare(rows[i].id[:], rows[j].id[:]) < 0
+	})
+	out := make([]flatledger.Block, len(rows))
+	for i := range rows {
+		out[i] = rows[i].block
 	}
 	return out
 }
