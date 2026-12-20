@@ -42,7 +42,9 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 	failures := 0
 	committed := 0
 	feedback := ""
-	s.logf("[overflow] trigger scope=%s failed_body_chars=%d initial_l=%d lane=%s", turn.Scope, failedBodyChars, l, lane.name)
+	initialImages := turn.imageCount()
+	imageLimited := initialImages > maxRequestImages
+	s.logf("[overflow] trigger scope=%s failed_body_chars=%d initial_l=%d images=%d lane=%s", turn.Scope, failedBodyChars, l, initialImages, lane.name)
 	confirmFull := func() (bool, error) {
 		answer := s.probeFullContext(r, turn, lane, feedback)
 		if answer.err != nil {
@@ -64,6 +66,12 @@ func (s *Server) foldEmergency(r *http.Request, turn *preparedTurn, lane foldLan
 		return false, fmt.Errorf("overflow: full-context probe returned ranges that did not commit")
 	}
 	for {
+		// A request rejected for its image count only needs enough folds to
+		// bring the visible view back under the provider's item cap.
+		if imageLimited && turn.imageCount() <= maxRequestImages {
+			s.logf("[overflow] done scope=%s batches=%d reason=image-limit images=%d lane=%s", turn.Scope, batches, turn.imageCount(), lane.name)
+			return committed, nil
+		}
 		end := turn.ProtectedAt
 		if end > len(turn.Messages) {
 			end = len(turn.Messages)

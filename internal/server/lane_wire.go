@@ -61,8 +61,8 @@ func (s *Server) logRenderedTurn(turn *preparedTurn) {
 	if turn == nil {
 		return
 	}
-	s.logf("[turn] scope=%s lane=%s source=%d messages=%d source_tokens=%d tokens=%d max_request_bytes=%d blocks=%d matched=%d unmatched=%d covered=%d",
-		turn.Scope, turn.Lane, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.ContextLimit,
+	s.logf("[turn] scope=%s lane=%s source=%d messages=%d source_tokens=%d tokens=%d images=%d max_request_bytes=%d blocks=%d matched=%d unmatched=%d covered=%d",
+		turn.Scope, turn.Lane, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.imageCount(), turn.ContextLimit,
 		turn.MatchedBlocks+turn.UnmatchedBlocks, turn.MatchedBlocks, turn.UnmatchedBlocks, turn.CoveredMessages)
 }
 
@@ -77,7 +77,7 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 		return
 	}
 	s.logRenderedTurn(turn)
-	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency()) {
+	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency() || turn.overImageLimit()) {
 		lane.Emergency(w, r, turn, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -259,7 +259,7 @@ func (s *Server) serveStreamLoop(w http.ResponseWriter, r *http.Request, lane la
 	if s.beingCompressed(w, turn) {
 		return
 	}
-	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency()) {
+	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency() || turn.overImageLimit()) {
 		lane.Emergency(w, r, turn, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
 		return
 	}

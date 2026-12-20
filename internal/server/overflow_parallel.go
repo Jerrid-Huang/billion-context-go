@@ -192,13 +192,22 @@ func splitOverflowWindows(messages []core.CoreMessage, compressible []bool, star
 			aligned = start
 		}
 		used := 0
+		images := 0
 		next := aligned
 		for next < end {
 			size := overflowMessageChars(messages[next])
 			if used+size > charBudget && next > aligned {
 				break
 			}
+			// Every probe is itself an upstream request: keep each window under
+			// the image cap so a probe can fold the images it names instead of
+			// failing the same image-limit check it is trying to repair.
+			msgImages := messageImageCount(messages[next])
+			if images+msgImages > maxRequestImages && next > aligned {
+				break
+			}
 			used += size
+			images += msgImages
 			next++
 		}
 		count := safeMessagePrefix(messages, aligned, next, end)

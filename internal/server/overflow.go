@@ -103,6 +103,11 @@ func isContextOverflow(status int, body []byte) bool {
 		"token",
 		"long",
 		"length",
+		// Magpie rejects image-bearing requests above its per-request item cap.
+		"image items",
+		"image limit",
+		"too many images",
+		"image count",
 		// Common Chinese phrasings for the same condition.
 		"超过",
 		"超出",

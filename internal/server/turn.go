@@ -117,6 +117,10 @@ type preparedTurn struct {
 // not a model window and never stops emergency compression.
 const maxRequestBytes = 8 << 20
 
+// maxRequestImages is the upstream provider's per-request image-item cap.
+// Magpie rejects a request above 10 images before the model sees it.
+const maxRequestImages = 10
+
 // overContext reports that the rendered outbound text already exceeds the
 // request-length guard.
 func (t *preparedTurn) overContext() bool {
@@ -125,6 +129,53 @@ func (t *preparedTurn) overContext() bool {
 
 func (t *preparedTurn) overDirectEmergency() bool {
 	return t.overContext()
+}
+
+// messageImageCount reports how many image items one rendered core message
+// carries. ContentParts is the ordered text/image shape used by tool results;
+// the other decoders render one image message per image.
+func messageImageCount(message core.CoreMessage) int {
+	if len(message.ContentParts) > 0 {
+		count := 0
+		for _, part := range message.ContentParts {
+			if part.Kind == core.ContentPartImage {
+				count++
+			}
+		}
+		return count
+	}
+	if message.ImagePart || message.ImageBase64 != "" {
+		return 1
+	}
+	if message.HasImage {
+		if count := len(message.MediaSeeds); count > 0 {
+			return count
+		}
+		return 1
+	}
+	return 0
+}
+
+// countImages reports the image items carried by a rendered message slice.
+func countImages(messages []core.CoreMessage) int {
+	total := 0
+	for _, message := range messages {
+		total += messageImageCount(message)
+	}
+	return total
+}
+
+func (t *preparedTurn) imageCount() int {
+	if t == nil {
+		return 0
+	}
+	return countImages(t.Messages)
+}
+
+// overImageLimit reports that the rendered view carries more image items than
+// the upstream provider accepts in one request.
+func (t *preparedTurn) overImageLimit() bool {
+	return t != nil && t.imageCount() > maxRequestImages
 }
 
 func (t *preparedTurn) outboundTextBytes() int {

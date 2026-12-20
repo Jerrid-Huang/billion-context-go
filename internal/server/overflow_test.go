@@ -19,6 +19,7 @@ func TestIsContextOverflowDistinguishesQuotaFromContext(t *testing.T) {
 		{name: "context 400", status: http.StatusBadRequest, body: `{"error":{"code":"context_length_exceeded","message":"maximum context length is 128000 tokens"}}`, want: true},
 		{name: "prompt too long 422", status: http.StatusUnprocessableEntity, body: `{"error":{"message":"prompt is too long: 200000 tokens"}}`, want: true},
 		{name: "chinese too long 422", status: http.StatusUnprocessableEntity, body: `{"error":{"message":"上下文长度超出限制"}}`, want: true},
+		{name: "magpie image items 400", status: http.StatusBadRequest, body: `{"error":{"message":"the request carries 48 image items, above the model's limit of 10"}}`, want: true},
 		{name: "413 always overflow", status: http.StatusRequestEntityTooLarge, body: `{}`, want: true},
 		{name: "generic 422", status: http.StatusUnprocessableEntity, body: `{"error":{"message":"unprocessable entity"}}`, want: false},
 	}
