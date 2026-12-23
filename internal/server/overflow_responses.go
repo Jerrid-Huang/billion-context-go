@@ -111,7 +111,8 @@ func (s *Server) buildResponsesProbe(rawBody map[string]jsonkit.RawMessage, turn
 	delete(raw, "max_tokens")
 	delete(raw, "stream_options")
 	delete(raw, "instructions")
-	return responses.EncodeRequestBody(raw, responsesItemsJSON(items), []jsonkit.RawMessage{}, false)
+	delete(raw, "tools")
+	return responses.EncodeRequestBody(raw, responsesItemsJSON(items), nil, false)
 }
 
 func (s *Server) longestResponsesProbe(rawBody map[string]jsonkit.RawMessage, turn *preparedTurn, projection responses.ResponsesProjection, start, end int, limit int, feedback string) (int, []byte, error) {
