@@ -71,15 +71,11 @@ var openAIOverflowInstruction = strings.Join([]string{
 	"- NONE is only for a window that reaches the protected tail and has nothing worth folding.",
 }, "\n")
 
-// isContextOverflow reports whether an upstream failure is the context-window
-// signal that starts the recovery loop, as opposed to a transport or auth error.
-func isContextOverflow(status int, body []byte) bool {
-	if status == http.StatusRequestEntityTooLarge {
-		return true
-	}
-	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
-		return false
-	}
+// isContextOverflow reports whether an upstream failure body carries the
+// context-window signal that starts the recovery loop, as opposed to a
+// transport, quota or auth error. The HTTP status is deliberately ignored:
+// gateways wrap the same upstream body under different status codes.
+func isContextOverflow(_ int, body []byte) bool {
 	text := strings.ToLower(string(body))
 	// Quota, budget, rate-limit and account failures can say "exceed" or
 	// "token" without being a context-length rejection. Never turn them into
@@ -89,6 +85,8 @@ func isContextOverflow(status int, body []byte) bool {
 		"quota", "rate limit", "rate_limit", "too many requests",
 		"insufficient balance", "insufficient_balance", "billing", "payment", "credit balance",
 		"refresh token", "revoked", "sign-in", "sign in", "unauthorized", "authentication",
+		"invalid token", "token expired", "expired token", "access token", "authorization",
+		"forbidden", "permission denied",
 		"invalid api key", "switched off", "not served", "model not found", "model_not_found",
 		"overloaded", "temporarily unavailable",
 	} {
@@ -240,7 +238,7 @@ func (s *Server) buildOpenAIProbe(rawBody map[string]jsonkit.RawMessage, turn *p
 	} else {
 		raw["max_completion_tokens"] = jsonkit.RawMessage(fmt.Sprintf("%d", overflowProbeOutput))
 	}
-	return openai.EncodeRequestBody(raw, probe, []jsonkit.RawMessage{}, false)
+	return openai.EncodeRequestBody(raw, probe, nil, false)
 }
 
 func cloneRawBody(raw map[string]jsonkit.RawMessage) map[string]jsonkit.RawMessage {
