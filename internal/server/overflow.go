@@ -77,7 +77,7 @@ func isContextOverflow(status int, body []byte) bool {
 	if status == http.StatusRequestEntityTooLarge {
 		return true
 	}
-	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity && status != http.StatusBadGateway {
 		return false
 	}
 	text := strings.ToLower(string(body))
