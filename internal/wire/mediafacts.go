@@ -13,6 +13,8 @@ import (
 	_ "image/png"
 	"regexp"
 	"strings"
+	"sync"
+	"unsafe"
 
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/webp"
@@ -83,14 +85,50 @@ type ImageFacts struct {
 	Height int
 }
 
+// imageFactsCacheMaxEntries bounds the process-wide cache of decode results.
+// Each entry holds only the hash identity and dimensions, never decoded pixels.
+const imageFactsCacheMaxEntries = 4096
+
+var imageFactsCache = struct {
+	mu      sync.RWMutex
+	entries map[[sha256.Size]byte]ImageFacts
+}{entries: make(map[[sha256.Size]byte]ImageFacts)}
+
+func imageFactsCacheKey(data string) [sha256.Size]byte {
+	return sha256.Sum256(unsafe.Slice(unsafe.StringData(data), len(data)))
+}
+
 // ImageFactsOfBase64 returns the content identity and dimensions of an inline
 // image payload. The image is decoded to canonical NRGBA pixels once: the same
 // traversal hashes the pixels and records their width/height. Payloads that are
 // not decodable images keep the decoded-byte hash fallback and zero dimensions.
+// Results are memoized by payload bytes so repeated history replay does not
+// decode the same image again.
 func ImageFactsOfBase64(data string) ImageFacts {
 	if data == "" {
 		return ImageFacts{}
 	}
+	key := imageFactsCacheKey(data)
+	imageFactsCache.mu.RLock()
+	cached, ok := imageFactsCache.entries[key]
+	imageFactsCache.mu.RUnlock()
+	if ok {
+		return cached
+	}
+	facts := computeImageFactsOfBase64(data)
+	imageFactsCache.mu.Lock()
+	if len(imageFactsCache.entries) >= imageFactsCacheMaxEntries {
+		for existing := range imageFactsCache.entries {
+			delete(imageFactsCache.entries, existing)
+			break
+		}
+	}
+	imageFactsCache.entries[key] = facts
+	imageFactsCache.mu.Unlock()
+	return facts
+}
+
+func computeImageFactsOfBase64(data string) ImageFacts {
 	decoded, err := base64.StdEncoding.DecodeString(data)
 	if err != nil {
 		sum := sha256.Sum256([]byte(data))

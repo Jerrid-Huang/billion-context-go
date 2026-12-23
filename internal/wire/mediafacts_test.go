@@ -62,3 +62,34 @@ func TestMediaSeedOfBase64HashesDecodedPixels(t *testing.T) {
 		t.Fatal("different pixels shared an image identity")
 	}
 }
+
+func TestImageFactsCacheReusesResult(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(x * 30), G: uint8(y * 30), B: 90, A: 255})
+		}
+	}
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, img); err != nil {
+		t.Fatal(err)
+	}
+	data := base64.StdEncoding.EncodeToString(encoded.Bytes())
+	key := imageFactsCacheKey(data)
+	facts := ImageFactsOfBase64(data)
+	if facts.Seed == "" || facts.Width != 8 || facts.Height != 8 {
+		t.Fatalf("unexpected facts %+v", facts)
+	}
+	imageFactsCache.mu.RLock()
+	cached, ok := imageFactsCache.entries[key]
+	imageFactsCache.mu.RUnlock()
+	if !ok {
+		t.Fatal("decode result was not cached")
+	}
+	if cached != facts {
+		t.Fatalf("cache entry %+v differs from result %+v", cached, facts)
+	}
+	if again := ImageFactsOfBase64(data); again != facts {
+		t.Fatalf("cached result changed: %+v != %+v", again, facts)
+	}
+}
