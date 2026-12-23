@@ -17,11 +17,26 @@ import (
 // (and therefore the m/b numbering) is reused for every refresh of the same
 // downstream request; a request whose source changed gets a new one.
 func (s *Server) prepareFlatTurn(scope, lane string, messages []core.CoreMessage) *preparedTurn {
+	return s.prepareFlatTurnTimed(nil, scope, lane, messages)
+}
+
+func (s *Server) prepareFlatTurnTimed(timing *requestTiming, scope, lane string, messages []core.CoreMessage) *preparedTurn {
 	if s.flatStore == nil {
 		return nil
 	}
 	clean := messages
-	session, err := newFlatSession(clean, s.flatStore, s.imageBilling, s.imageTokenCap)
+	var stages prepareStages
+	var profile *prepareStages
+	if timing != nil {
+		profile = &stages
+	}
+	session, err := newFlatSessionProfiled(clean, s.flatStore, s.imageBilling, s.imageTokenCap, profile)
+	if timing != nil {
+		timing.split = stages.split
+		timing.hash = stages.hash
+		timing.match = stages.match
+		timing.render = stages.render
+	}
 	if err != nil {
 		s.logf("[flat] session scope=%s err=%v", scope, err)
 		return s.flatDegradedTurn(scope, lane, clean)

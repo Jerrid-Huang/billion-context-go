@@ -68,7 +68,7 @@ func (s *Server) ServeResponses(w http.ResponseWriter, r *http.Request) {
 	restoreOutputBudget(r, req.Model, rawBody)
 	markCore(r)
 
-	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), projection.Msgs)
+	turn := s.prepareTurnTimed(requestTimingOf(r), scopeFromRequest(r), laneFromRequest(r), projection.Msgs)
 	markPrepared(r)
 	turn.PluginMode = s.pluginModeFromRequest(r)
 	turn.BiliFixedTokens = s.biliFixedTokens(projection.Msgs, "responses", noteModeFromRawTools(req.Tools), turn.PluginMode)

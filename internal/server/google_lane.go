@@ -43,7 +43,7 @@ func (s *Server) ServeGoogle(w http.ResponseWriter, r *http.Request) {
 	flat := google.GoogleToCore(req)
 	restoreOutputBudget(r, model, rawBody)
 	markCore(r)
-	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
+	turn := s.prepareTurnTimed(requestTimingOf(r), scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
 	markPrepared(r)
 	turn.PluginMode = s.pluginModeFromRequest(r)
 	var googleNames []string

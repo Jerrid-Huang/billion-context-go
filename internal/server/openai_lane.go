@@ -87,7 +87,7 @@ func (s *Server) ServeOpenAI(w http.ResponseWriter, r *http.Request) {
 	flat := openai.OpenAIToCore(req)
 	restoreOutputBudget(r, req.Model, rawBody)
 	markCore(r)
-	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
+	turn := s.prepareTurnTimed(requestTimingOf(r), scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
 	markPrepared(r)
 	turn.PluginMode = s.pluginModeFromRequest(r)
 	names := make([]string, 0, len(req.Tools))

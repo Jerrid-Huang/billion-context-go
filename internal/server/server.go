@@ -345,7 +345,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	restoreOutputBudget(r, req.Model, rawBody)
 	markCore(r)
 
-	turn := s.prepareTurn(scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
+	turn := s.prepareTurnTimed(requestTimingOf(r), scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
 	markPrepared(r)
 	turn.PluginMode = s.pluginModeFromRequest(r)
 	turn.BiliFixedTokens = s.biliFixedTokens(flat.Msgs, "anthropic", noteModeFromRawTools(req.Tools), turn.PluginMode)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"billioncontext/internal/core"
 	"billioncontext/internal/flatledger"
@@ -50,9 +51,17 @@ func flatSourceSignature(table unit.Table) [32]byte {
 }
 
 func newFlatSession(source []core.CoreMessage, store *flatStore, billing string, imageCap int) (*flatSession, error) {
-	table, err := unit.BuildTable(source)
+	return newFlatSessionProfiled(source, store, billing, imageCap, nil)
+}
+
+func newFlatSessionProfiled(source []core.CoreMessage, store *flatStore, billing string, imageCap int, profile *prepareStages) (*flatSession, error) {
+	table, buildTiming, err := unit.BuildTableTimed(source)
 	if err != nil {
 		return nil, err
+	}
+	if profile != nil {
+		profile.split = buildTiming.Split
+		profile.hash = buildTiming.Hash
 	}
 	unitTokens := unitTokensForSource(source, table, billing, imageCap)
 	sourceTokens := 0
@@ -69,7 +78,7 @@ func newFlatSession(source []core.CoreMessage, store *flatStore, billing string,
 		numbering:    newFlatNumbering(),
 		decompressed: make(map[int]bool),
 	}
-	if err := session.renderLocked(); err != nil {
+	if err := session.renderLockedProfiled(profile); err != nil {
 		return nil, err
 	}
 	return session, nil
@@ -112,13 +121,25 @@ func (v flatView) coversLastUser(first, last int) bool {
 }
 
 func (s *flatSession) renderLocked() error {
+	return s.renderLockedProfiled(nil)
+}
+
+func (s *flatSession) renderLockedProfiled(profile *prepareStages) error {
 	if s.store == nil {
 		return fmt.Errorf("flat session: no ledger store")
 	}
+	var matchStart time.Time
+	if profile != nil {
+		matchStart = time.Now()
+	}
 	ledger := flatledger.New(ledgerBlocksForTable(s.store.snapshot(), s.table))
-	view, err := buildFlatViewCleanTable(s.source, ledger, s.numbering, s.table, s.unitTokens)
+	view, err := buildFlatViewCleanTableProfiled(s.source, ledger, s.numbering, s.table, s.unitTokens, profile, matchStart)
 	if err != nil {
 		return err
+	}
+	var renderStart time.Time
+	if profile != nil {
+		renderStart = time.Now()
 	}
 	for _, message := range s.appendix {
 		message.ACPPrefix = ""
@@ -151,6 +172,9 @@ func (s *flatSession) renderLocked() error {
 			}
 			break
 		}
+	}
+	if profile != nil {
+		profile.render += time.Since(renderStart)
 	}
 	s.view = view
 	return nil

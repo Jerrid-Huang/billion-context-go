@@ -194,6 +194,10 @@ func (s *Server) prepareTurn(scope, lane string, messages []core.CoreMessage) *p
 	return s.prepareFlatTurn(scope, lane, messages)
 }
 
+func (s *Server) prepareTurnTimed(timing *requestTiming, scope, lane string, messages []core.CoreMessage) *preparedTurn {
+	return s.prepareFlatTurnTimed(timing, scope, lane, messages)
+}
+
 // firstCoreUserText returns the first non-empty user message text.
 func firstCoreUserText(messages []core.CoreMessage) string {
 	for _, message := range messages {

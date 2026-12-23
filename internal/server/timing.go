@@ -33,6 +33,22 @@ type requestTiming struct {
 	parsed   time.Duration
 	core     time.Duration
 	prepared time.Duration
+	// Prepare breakdown, measured on the first request preparation:
+	// split is unit grouping, hash is unit identity hashing, match is the
+	// ledger snapshot/index/render pass, and render is flat view assembly.
+	split  time.Duration
+	hash   time.Duration
+	match  time.Duration
+	render time.Duration
+}
+
+// prepareStages carries the prepare breakdown from the flat session into the
+// request timing record.
+type prepareStages struct {
+	split  time.Duration
+	hash   time.Duration
+	match  time.Duration
+	render time.Duration
 }
 
 func markRead(r *http.Request, n int) {
@@ -76,6 +92,15 @@ func phaseAt(a time.Duration) string {
 	return a.Round(time.Millisecond).String()
 }
 
+// stageDuration renders a fine-grained prepare phase. Microsecond rounding
+// keeps sub-millisecond matching/rendering work visible without noisy digits.
+func stageDuration(d time.Duration) string {
+	if d <= 0 {
+		return "-"
+	}
+	return d.Round(time.Microsecond).String()
+}
+
 func withRequestTiming(r *http.Request) *http.Request {
 	timing := &requestTiming{start: time.Now()}
 	return r.WithContext(context.WithValue(r.Context(), timingKey{}, timing))
@@ -95,12 +120,16 @@ func (s *Server) logTiming(r *http.Request) {
 	if timing == nil || timing.round == 0 {
 		return
 	}
-	s.logf("[timing] scope=%s rounds=%d read=%s parse=%s core=%s prepare=%s encode=%s handoff=%s upload=%s headers=%s total=%s body_bytes=%d in_bytes=%d",
+	s.logf("[timing] scope=%s rounds=%d read=%s parse=%s core=%s prepare=%s split=%s hash=%s match=%s render=%s encode=%s handoff=%s upload=%s headers=%s total=%s body_bytes=%d in_bytes=%d",
 		scopeFromRequest(r), timing.round,
 		phaseAt(timing.read),
 		phaseDelta(timing.parsed, timing.read),
 		phaseDelta(timing.core, timing.parsed),
 		phaseDelta(timing.prepared, timing.core),
+		stageDuration(timing.split),
+		stageDuration(timing.hash),
+		stageDuration(timing.match),
+		stageDuration(timing.render),
 		phaseDelta(timing.handoff, timing.prepared),
 		phaseAt(timing.handoff),
 		phaseAt(timing.upload),

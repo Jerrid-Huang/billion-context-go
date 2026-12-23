@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"billioncontext/internal/core"
 	"billioncontext/internal/flatledger"
@@ -136,6 +137,10 @@ func buildFlatViewClean(clean []core.CoreMessage, ledger *flatledger.Ledger, num
 }
 
 func buildFlatViewCleanTable(clean []core.CoreMessage, ledger *flatledger.Ledger, numbering *flatNumbering, table unit.Table, unitTokens []int) (flatView, error) {
+	return buildFlatViewCleanTableProfiled(clean, ledger, numbering, table, unitTokens, nil, time.Time{})
+}
+
+func buildFlatViewCleanTableProfiled(clean []core.CoreMessage, ledger *flatledger.Ledger, numbering *flatNumbering, table unit.Table, unitTokens []int, profile *prepareStages, matchStart time.Time) (flatView, error) {
 	hashes := make([]flatledger.Hash, 0, table.Len())
 	for _, id := range table.IDs {
 		hash, ok := flatledger.FromIdentity(id)
@@ -145,6 +150,13 @@ func buildFlatViewCleanTable(clean []core.CoreMessage, ledger *flatledger.Ledger
 		hashes = append(hashes, hash)
 	}
 	result := ledger.Render(hashes)
+	if profile != nil && !matchStart.IsZero() {
+		profile.match = time.Since(matchStart)
+	}
+	var renderStart time.Time
+	if profile != nil {
+		renderStart = time.Now()
+	}
 	// Allocate bNN for every match event, in match-discovery order. A nested or
 	// dead block already consumes a number even though it is not in the visible
 	// output; the visible view.Blocks is only a numbered subset.
@@ -328,6 +340,9 @@ func buildFlatViewCleanTable(clean []core.CoreMessage, ledger *flatledger.Ledger
 	}
 	view.SourceElementAt = elementOf
 	tagFlatView(view.Messages, view.UnitOf)
+	if profile != nil {
+		profile.render = time.Since(renderStart)
+	}
 	return view, nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -395,10 +396,27 @@ func (t Table) Messages(unit int) []int { return t.sources[unit] }
 // coverage and fold decision in the flat engine uses this table, so the unit is
 // the smallest addressable thing everywhere.
 func BuildTable(messages []core.CoreMessage) (Table, error) {
+	table, _, err := BuildTableTimed(messages)
+	return table, err
+}
+
+// BuildTiming reports the two phases BuildTable spends on unit grouping and
+// identity hashing. Callers that profile the prepare path can consume it
+// without changing the ordinary BuildTable API.
+type BuildTiming struct {
+	Split time.Duration
+	Hash  time.Duration
+}
+
+// BuildTableTimed is BuildTable with per-phase durations attached.
+func BuildTableTimed(messages []core.CoreMessage) (Table, BuildTiming, error) {
+	splitStart := time.Now()
 	units, sources, err := buildUnits(messages)
 	if err != nil {
-		return Table{}, err
+		return Table{}, BuildTiming{}, err
 	}
+	split := time.Since(splitStart)
+	hashStart := time.Now()
 	table := Table{
 		IDs:       make([]string, len(units)),
 		LegacyIDs: make([]string, len(units)),
@@ -428,7 +446,7 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 			table.UnitOf[at] = unit
 		}
 	}
-	return table, nil
+	return table, BuildTiming{Split: split, Hash: time.Since(hashStart)}, nil
 }
 
 // Hash is the protocol-neutral unit identity for callers that have only the
