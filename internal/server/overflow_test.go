@@ -1,8 +1,13 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"billioncontext/internal/jsonkit"
 )
 
 func TestIsContextOverflowDistinguishesQuotaFromContext(t *testing.T) {
@@ -29,5 +34,45 @@ func TestIsContextOverflowDistinguishesQuotaFromContext(t *testing.T) {
 				t.Fatalf("isContextOverflow(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestOpenAIProbeOmitsTools(t *testing.T) {
+	s := &Server{}
+	raw := map[string]jsonkit.RawMessage{"model": jsonkit.RawMessage(`"test"`)}
+	body, err := s.buildOpenAIProbe(raw, &preparedTurn{}, 0, 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if tools, ok := parsed["tools"]; ok {
+		t.Fatalf("probe must omit tools, got %s", tools)
+	}
+}
+
+func TestEmergencyResultUsesRetryableBeingCompressed(t *testing.T) {
+	rec := httptest.NewRecorder()
+	s := &Server{}
+	s.writeEmergencyResult(rec, http.StatusBadRequest, true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "30" {
+		t.Fatalf("Retry-After = %q, want 30", got)
+	}
+	var payload struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Error.Type != "being_compressed" || !strings.Contains(payload.Error.Message, "beingCompressed") {
+		t.Fatalf("unexpected emergency error payload: %s", rec.Body.String())
 	}
 }

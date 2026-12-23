@@ -240,7 +240,7 @@ func (s *Server) buildOpenAIProbe(rawBody map[string]jsonkit.RawMessage, turn *p
 	} else {
 		raw["max_completion_tokens"] = jsonkit.RawMessage(fmt.Sprintf("%d", overflowProbeOutput))
 	}
-	return openai.EncodeRequestBody(raw, probe, []jsonkit.RawMessage{}, false)
+	return openai.EncodeRequestBody(raw, probe, nil, false)
 }
 
 func cloneRawBody(raw map[string]jsonkit.RawMessage) map[string]jsonkit.RawMessage {

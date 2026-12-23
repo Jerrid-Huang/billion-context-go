@@ -320,7 +320,7 @@ func (s *Server) writeEmergencyResult(w http.ResponseWriter, upstreamStatus int,
 	if upstreamStatus == http.StatusTooManyRequests {
 		status = http.StatusTooManyRequests
 	}
-	writeEmergencyResponse(w, status, emergencyRetryAfter, "context_length_exceeded", "context is too long; emergency compression is running in the background; retry after 60 seconds")
+	writeEmergencyResponse(w, status, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
 }
 
 // emergencyBusy rejects a retry of a turn that is already being compacted in
