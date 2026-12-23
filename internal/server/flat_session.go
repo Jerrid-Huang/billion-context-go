@@ -62,6 +62,10 @@ func newFlatSessionProfiled(source []core.CoreMessage, store *flatStore, billing
 	if profile != nil {
 		profile.split = buildTiming.Split
 		profile.hash = buildTiming.Hash
+		profile.canonicalize = buildTiming.Canonicalize
+		profile.segmentHash = buildTiming.SegmentHash
+		profile.outerHash = buildTiming.OuterHash
+		profile.legacyHash = buildTiming.LegacyHash
 	}
 	unitTokens := unitTokensForSource(source, table, billing, imageCap)
 	sourceTokens := 0

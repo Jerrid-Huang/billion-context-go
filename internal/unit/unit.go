@@ -404,8 +404,12 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 // identity hashing. Callers that profile the prepare path can consume it
 // without changing the ordinary BuildTable API.
 type BuildTiming struct {
-	Split time.Duration
-	Hash  time.Duration
+	Split        time.Duration
+	Hash         time.Duration
+	Canonicalize time.Duration
+	SegmentHash  time.Duration
+	OuterHash    time.Duration
+	LegacyHash   time.Duration
 }
 
 // BuildTableTimed is BuildTable with per-phase durations attached.
@@ -417,6 +421,7 @@ func BuildTableTimed(messages []core.CoreMessage) (Table, BuildTiming, error) {
 	}
 	split := time.Since(splitStart)
 	hashStart := time.Now()
+	timing := BuildTiming{Split: split}
 	table := Table{
 		IDs:       make([]string, len(units)),
 		LegacyIDs: make([]string, len(units)),
@@ -430,7 +435,9 @@ func BuildTableTimed(messages []core.CoreMessage) (Table, BuildTiming, error) {
 		if !isSystemReminderMessage(message) {
 			continue
 		}
+		legacyStart := time.Now()
 		old := legacyHashUnit(Unit{Kind: KindMessage, Message: message})
+		timing.LegacyHash += time.Since(legacyStart)
 		if old != "" {
 			table.DroppedLegacyIDs = append(table.DroppedLegacyIDs, old)
 		}
@@ -440,13 +447,16 @@ func BuildTableTimed(messages []core.CoreMessage) (Table, BuildTiming, error) {
 		for _, at := range sources[unit] {
 			msgs = append(msgs, messages[at])
 		}
-		table.IDs[unit] = hashUnit(units[unit], msgs)
+		table.IDs[unit] = hashUnitProfiled(units[unit], msgs, &timing)
+		legacyStart := time.Now()
 		table.LegacyIDs[unit] = legacyHashUnit(units[unit])
+		timing.LegacyHash += time.Since(legacyStart)
 		for _, at := range sources[unit] {
 			table.UnitOf[at] = unit
 		}
 	}
-	return table, BuildTiming{Split: split, Hash: time.Since(hashStart)}, nil
+	timing.Hash = time.Since(hashStart)
+	return table, timing, nil
 }
 
 // Hash is the protocol-neutral unit identity for callers that have only the
@@ -512,18 +522,37 @@ func messageContentSegments(m core.CoreMessage) []contentSegment {
 }
 
 func hashContentSegments(messages []core.CoreMessage) []string {
+	return hashContentSegmentsTimed(messages, nil)
+}
+
+func hashContentSegmentsTimed(messages []core.CoreMessage, timing *BuildTiming) []string {
 	parts := make([]string, 0, len(messages))
 	for i := range messages {
 		if isTransparent(messages[i]) {
 			continue
 		}
-		for _, segment := range messageContentSegments(messages[i]) {
+		segStart := time.Now()
+		segments := messageContentSegments(messages[i])
+		if timing != nil {
+			timing.Canonicalize += time.Since(segStart)
+		}
+		for _, segment := range segments {
 			if segment.image {
 				parts = append(parts, "i:"+segment.seed)
 				continue
 			}
-			sum := sha256.Sum256([]byte(canonicalText(segment.text)))
-			parts = append(parts, "t:"+hex.EncodeToString(sum[:]))
+			canonStart := time.Now()
+			text := canonicalText(segment.text)
+			if timing != nil {
+				timing.Canonicalize += time.Since(canonStart)
+			}
+			sumStart := time.Now()
+			sum := sha256.Sum256([]byte(text))
+			part := "t:" + hex.EncodeToString(sum[:])
+			if timing != nil {
+				timing.SegmentHash += time.Since(sumStart)
+			}
+			parts = append(parts, part)
 		}
 	}
 	return parts
@@ -536,33 +565,68 @@ func writeContentSegments(h io.Writer, messages []core.CoreMessage) {
 }
 
 func hashUnit(u Unit, source []core.CoreMessage) string {
+	return hashUnitProfiled(u, source, nil)
+}
+
+func hashUnitProfiled(u Unit, source []core.CoreMessage, timing *BuildTiming) string {
 	h := sha256.New()
 	switch u.Kind {
 	case KindTool:
+		argStart := time.Now()
+		args := canonicalArgsOf(u.Call)
+		if timing != nil {
+			timing.Canonicalize += time.Since(argStart)
+		}
+		var resultParts []string
+		if u.Result != nil {
+			resultParts = hashContentSegmentsTimed([]core.CoreMessage{*u.Result}, timing)
+		}
+		callStart := time.Now()
+		callSegments := messageContentSegments(u.Call)
+		if timing != nil {
+			timing.Canonicalize += time.Since(callStart)
+		}
+		outerStart := time.Now()
 		io.WriteString(h, deref(u.Call.ToolName))
-		io.WriteString(h, canonicalArgsOf(u.Call))
+		io.WriteString(h, args)
 		// The error flags are protocol metadata, not content.
 		if u.Result != nil {
 			h.Write([]byte{1})
-			writeContentSegments(h, []core.CoreMessage{*u.Result})
+			for _, part := range resultParts {
+				io.WriteString(h, part)
+			}
 		} else {
 			// A missing result and a synthetic empty result are the same
 			// identity; pi-ai inserts "No result provided" for orphan calls.
 			h.Write([]byte{1})
 		}
-		for _, segment := range messageContentSegments(u.Call) {
+		for _, segment := range callSegments {
 			if segment.image {
 				io.WriteString(h, "i:"+segment.seed)
 			}
 		}
-	default:
-		io.WriteString(h, string(hashContentType(u.Message.ContentType)))
-		if len(source) == 0 {
-			source = u.Messages()
+		out := "u_" + hex.EncodeToString(h.Sum(nil))
+		if timing != nil {
+			timing.OuterHash += time.Since(outerStart)
 		}
-		writeContentSegments(h, source)
+		return out
+	default:
+		src := source
+		if len(src) == 0 {
+			src = u.Messages()
+		}
+		parts := hashContentSegmentsTimed(src, timing)
+		outerStart := time.Now()
+		io.WriteString(h, string(hashContentType(u.Message.ContentType)))
+		for _, part := range parts {
+			io.WriteString(h, part)
+		}
+		out := "u_" + hex.EncodeToString(h.Sum(nil))
+		if timing != nil {
+			timing.OuterHash += time.Since(outerStart)
+		}
+		return out
 	}
-	return "u_" + hex.EncodeToString(h.Sum(nil))
 }
 
 // legacyHashUnit reproduces the identity hash used before content-part
