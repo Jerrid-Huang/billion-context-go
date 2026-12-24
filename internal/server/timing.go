@@ -36,25 +36,27 @@ type requestTiming struct {
 	// Prepare breakdown, measured on the first request preparation:
 	// split is unit grouping, hash is unit identity hashing, match is the
 	// ledger snapshot/index/render pass, and render is flat view assembly.
-	split        time.Duration
-	hash         time.Duration
-	match        time.Duration
-	render       time.Duration
-	canonicalize time.Duration
-	segmentHash  time.Duration
-	outerHash    time.Duration
+	split         time.Duration
+	hash          time.Duration
+	match         time.Duration
+	render        time.Duration
+	canonicalize  time.Duration
+	canonicalText time.Duration
+	segmentHash   time.Duration
+	outerHash     time.Duration
 }
 
 // prepareStages carries the prepare breakdown from the flat session into the
 // request timing record.
 type prepareStages struct {
-	split        time.Duration
-	hash         time.Duration
-	match        time.Duration
-	render       time.Duration
-	canonicalize time.Duration
-	segmentHash  time.Duration
-	outerHash    time.Duration
+	split         time.Duration
+	hash          time.Duration
+	match         time.Duration
+	render        time.Duration
+	canonicalize  time.Duration
+	canonicalText time.Duration
+	segmentHash   time.Duration
+	outerHash     time.Duration
 }
 
 func markRead(r *http.Request, n int) {
@@ -126,7 +128,7 @@ func (s *Server) logTiming(r *http.Request) {
 	if timing == nil || timing.round == 0 {
 		return
 	}
-	s.logf("[timing] scope=%s rounds=%d read=%s parse=%s core=%s prepare=%s split=%s hash=%s canon=%s seg_hash=%s outer_hash=%s match=%s render=%s encode=%s handoff=%s upload=%s headers=%s total=%s body_bytes=%d in_bytes=%d",
+	s.logf("[timing] scope=%s rounds=%d read=%s parse=%s core=%s prepare=%s split=%s hash=%s canon=%s canon_text=%s seg_hash=%s outer_hash=%s match=%s render=%s encode=%s handoff=%s upload=%s headers=%s total=%s body_bytes=%d in_bytes=%d",
 		scopeFromRequest(r), timing.round,
 		phaseAt(timing.read),
 		phaseDelta(timing.parsed, timing.read),
@@ -135,6 +137,7 @@ func (s *Server) logTiming(r *http.Request) {
 		stageDuration(timing.split),
 		stageDuration(timing.hash),
 		stageDuration(timing.canonicalize),
+		stageDuration(timing.canonicalText),
 		stageDuration(timing.segmentHash),
 		stageDuration(timing.outerHash),
 		stageDuration(timing.match),

@@ -35,6 +35,7 @@ func (s *Server) prepareFlatTurnTimed(timing *requestTiming, scope, lane string,
 		timing.split = stages.split
 		timing.hash = stages.hash
 		timing.canonicalize = stages.canonicalize
+		timing.canonicalText = stages.canonicalText
 		timing.segmentHash = stages.segmentHash
 		timing.outerHash = stages.outerHash
 		timing.match = stages.match

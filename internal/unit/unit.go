@@ -65,7 +65,11 @@ type transparentSource struct {
 }
 
 func isTransparent(m core.CoreMessage) bool {
-	return m.ContentType == core.ContentReasoning || m.Role == core.RoleSystem || m.OriginalRole == "developer" || isBlankAssistantText(m) || isSystemReminderMessage(m)
+	return isTransparentTimed(m, nil)
+}
+
+func isTransparentTimed(m core.CoreMessage, timing *BuildTiming) bool {
+	return m.ContentType == core.ContentReasoning || m.Role == core.RoleSystem || m.OriginalRole == "developer" || isBlankAssistantTextTimed(m, timing) || isSystemReminderMessage(m)
 }
 
 // isSystemReminderMessage recognizes a mid-history system message that the
@@ -124,6 +128,10 @@ func isSystemReminderText(text string) bool {
 // the unit sequence stable across protocol switches; the original source stays
 // attached to its neighbouring unit for rendering.
 func isBlankAssistantText(m core.CoreMessage) bool {
+	return isBlankAssistantTextTimed(m, nil)
+}
+
+func isBlankAssistantTextTimed(m core.CoreMessage, timing *BuildTiming) bool {
 	if m.Role != core.RoleAssistant || m.ContentType != core.ContentText {
 		return false
 	}
@@ -134,11 +142,11 @@ func isBlankAssistantText(m core.CoreMessage) bool {
 		if part.Kind == core.ContentPartImage {
 			return false
 		}
-		if part.Kind == core.ContentPartText && canonicalText(part.Text) != "" {
+		if part.Kind == core.ContentPartText && canonicalTextTimed(part.Text, timing) != "" {
 			return false
 		}
 	}
-	return canonicalText(m.TextBody()) == ""
+	return canonicalTextTimed(m.TextBody(), timing) == ""
 }
 
 func attachmentIsReasoning(m core.CoreMessage) bool {
@@ -395,11 +403,12 @@ func BuildTable(messages []core.CoreMessage) (Table, error) {
 // identity hashing. Callers that profile the prepare path can consume it
 // without changing the ordinary BuildTable API.
 type BuildTiming struct {
-	Split        time.Duration
-	Hash         time.Duration
-	Canonicalize time.Duration
-	SegmentHash  time.Duration
-	OuterHash    time.Duration
+	Split         time.Duration
+	Hash          time.Duration
+	Canonicalize  time.Duration
+	CanonicalText time.Duration
+	SegmentHash   time.Duration
+	OuterHash     time.Duration
 }
 
 // BuildTableTimed is BuildTable with per-phase durations attached.
@@ -446,6 +455,10 @@ type contentSegment struct {
 }
 
 func messageContentSegments(m core.CoreMessage) []contentSegment {
+	return messageContentSegmentsTimed(m, nil)
+}
+
+func messageContentSegmentsTimed(m core.CoreMessage, timing *BuildTiming) []contentSegment {
 	if len(m.ContentParts) > 0 {
 		if m.ContentType == core.ContentToolResult && isPlaceholderToolResult(m) {
 			return nil
@@ -480,9 +493,9 @@ func messageContentSegments(m core.CoreMessage) []contentSegment {
 			return out
 		}
 	}
-	text := unitText(m)
+	text := unitTextTimed(m, timing)
 	if m.ContentType == core.ContentToolResult {
-		text = canonicalToolResultText(m)
+		text = canonicalToolResultTextTimed(m, timing)
 	}
 	out := make([]contentSegment, 0, 1)
 	if text != "" {
@@ -503,11 +516,16 @@ func hashContentSegments(messages []core.CoreMessage) []string {
 func hashContentSegmentsTimed(messages []core.CoreMessage, timing *BuildTiming) []string {
 	parts := make([]string, 0, len(messages))
 	for i := range messages {
-		if isTransparent(messages[i]) {
+		transparentStart := time.Now()
+		transparent := isTransparentTimed(messages[i], timing)
+		if timing != nil {
+			timing.Canonicalize += time.Since(transparentStart)
+		}
+		if transparent {
 			continue
 		}
 		segStart := time.Now()
-		segments := messageContentSegments(messages[i])
+		segments := messageContentSegmentsTimed(messages[i], timing)
 		if timing != nil {
 			timing.Canonicalize += time.Since(segStart)
 		}
@@ -517,7 +535,7 @@ func hashContentSegmentsTimed(messages []core.CoreMessage, timing *BuildTiming) 
 				continue
 			}
 			canonStart := time.Now()
-			text := canonicalText(segment.text)
+			text := canonicalTextTimed(segment.text, timing)
 			if timing != nil {
 				timing.Canonicalize += time.Since(canonStart)
 			}
@@ -557,7 +575,7 @@ func hashUnitProfiled(u Unit, source []core.CoreMessage, timing *BuildTiming) st
 			resultParts = hashContentSegmentsTimed([]core.CoreMessage{*u.Result}, timing)
 		}
 		callStart := time.Now()
-		callSegments := messageContentSegments(u.Call)
+		callSegments := messageContentSegmentsTimed(u.Call, timing)
 		if timing != nil {
 			timing.Canonicalize += time.Since(callStart)
 		}
@@ -612,6 +630,10 @@ func canonicalArgsOf(m core.CoreMessage) string {
 }
 
 func unitText(m core.CoreMessage) string {
+	return unitTextTimed(m, nil)
+}
+
+func unitTextTimed(m core.CoreMessage, timing *BuildTiming) string {
 	text := m.TextBody()
 	if m.ImagePart && len(mediaSeeds(m)) > 0 {
 		return ""
@@ -619,7 +641,7 @@ func unitText(m core.CoreMessage) string {
 	if len(mediaSeeds(m)) > 0 && len(imageHandleRE.FindAllStringSubmatch(text, -1)) > 0 {
 		return ""
 	}
-	return canonicalText(text)
+	return canonicalTextTimed(text, timing)
 }
 
 func mediaSeeds(m core.CoreMessage) []string {
@@ -645,6 +667,10 @@ func mediaSeeds(m core.CoreMessage) []string {
 var imageDigestRE = regexp.MustCompile(`sha256:[0-9a-f]{8,}`)
 
 func canonicalToolResultText(m core.CoreMessage) string {
+	return canonicalToolResultTextTimed(m, nil)
+}
+
+func canonicalToolResultTextTimed(m core.CoreMessage, timing *BuildTiming) string {
 	if isPlaceholderToolResult(m) {
 		return ""
 	}
@@ -656,12 +682,12 @@ func canonicalToolResultText(m core.CoreMessage) string {
 		decoder.UseNumber()
 		if err := decoder.Decode(&value); err == nil {
 			if flattened, ok := flattenResultValue(value); ok {
-				return canonicalText(flattened)
+				return canonicalTextTimed(flattened, timing)
 			}
-			return canonicalText(wire.CanonicalToolArgs(trimmed))
+			return canonicalTextTimed(wire.CanonicalToolArgs(trimmed), timing)
 		}
 	}
-	return unitText(m)
+	return unitTextTimed(m, timing)
 }
 
 // isPlaceholderToolResult recognizes the synthetic empty-result strings some
@@ -747,6 +773,15 @@ func canonicalText(text string) string {
 	text = stripToolMarkup(text)
 	text = canonicalImageText(text)
 	return stripWhitespace(text)
+}
+
+func canonicalTextTimed(text string, timing *BuildTiming) string {
+	start := time.Now()
+	out := canonicalText(text)
+	if timing != nil {
+		timing.CanonicalText += time.Since(start)
+	}
+	return out
 }
 
 // imageHandleRE matches the durable part of a model-facing image handle:
