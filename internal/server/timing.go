@@ -43,7 +43,6 @@ type requestTiming struct {
 	canonicalize time.Duration
 	segmentHash  time.Duration
 	outerHash    time.Duration
-	legacyHash   time.Duration
 }
 
 // prepareStages carries the prepare breakdown from the flat session into the
@@ -56,7 +55,6 @@ type prepareStages struct {
 	canonicalize time.Duration
 	segmentHash  time.Duration
 	outerHash    time.Duration
-	legacyHash   time.Duration
 }
 
 func markRead(r *http.Request, n int) {
@@ -128,7 +126,7 @@ func (s *Server) logTiming(r *http.Request) {
 	if timing == nil || timing.round == 0 {
 		return
 	}
-	s.logf("[timing] scope=%s rounds=%d read=%s parse=%s core=%s prepare=%s split=%s hash=%s canon=%s seg_hash=%s outer_hash=%s legacy_hash=%s match=%s render=%s encode=%s handoff=%s upload=%s headers=%s total=%s body_bytes=%d in_bytes=%d",
+	s.logf("[timing] scope=%s rounds=%d read=%s parse=%s core=%s prepare=%s split=%s hash=%s canon=%s seg_hash=%s outer_hash=%s match=%s render=%s encode=%s handoff=%s upload=%s headers=%s total=%s body_bytes=%d in_bytes=%d",
 		scopeFromRequest(r), timing.round,
 		phaseAt(timing.read),
 		phaseDelta(timing.parsed, timing.read),
@@ -139,7 +137,6 @@ func (s *Server) logTiming(r *http.Request) {
 		stageDuration(timing.canonicalize),
 		stageDuration(timing.segmentHash),
 		stageDuration(timing.outerHash),
-		stageDuration(timing.legacyHash),
 		stageDuration(timing.match),
 		stageDuration(timing.render),
 		phaseDelta(timing.handoff, timing.prepared),

@@ -370,15 +370,6 @@ func hashContentType(ct core.MessageContentType) core.MessageContentType {
 type Table struct {
 	// IDs is one unit.Hash per unit, in source order of the unit heads.
 	IDs []string
-	// LegacyIDs holds the pre-content-part identity of each unit. It is only
-	// used to keep already-persisted ledger rows matchable after the hash
-	// format change; new rows always use IDs.
-	LegacyIDs []string
-	// DroppedLegacyIDs are identities that old persisted block sequences may
-	// contain for messages that are transparent in the current canonical form
-	// (for example a pi-ai <system-reminder> user wrapper). The server removes
-	// those hashes when translating legacy blocks.
-	DroppedLegacyIDs []string
 	// UnitOf is parallel to the source messages: the unit each one belongs to.
 	UnitOf []int
 	// sources is parallel to IDs: the source message indexes, in order.
@@ -409,7 +400,6 @@ type BuildTiming struct {
 	Canonicalize time.Duration
 	SegmentHash  time.Duration
 	OuterHash    time.Duration
-	LegacyHash   time.Duration
 }
 
 // BuildTableTimed is BuildTable with per-phase durations attached.
@@ -423,24 +413,12 @@ func BuildTableTimed(messages []core.CoreMessage) (Table, BuildTiming, error) {
 	hashStart := time.Now()
 	timing := BuildTiming{Split: split}
 	table := Table{
-		IDs:       make([]string, len(units)),
-		LegacyIDs: make([]string, len(units)),
-		UnitOf:    make([]int, len(messages)),
-		sources:   sources,
+		IDs:     make([]string, len(units)),
+		UnitOf:  make([]int, len(messages)),
+		sources: sources,
 	}
 	for i := range table.UnitOf {
 		table.UnitOf[i] = -1
-	}
-	for _, message := range messages {
-		if !isSystemReminderMessage(message) {
-			continue
-		}
-		legacyStart := time.Now()
-		old := legacyHashUnit(Unit{Kind: KindMessage, Message: message})
-		timing.LegacyHash += time.Since(legacyStart)
-		if old != "" {
-			table.DroppedLegacyIDs = append(table.DroppedLegacyIDs, old)
-		}
 	}
 	for unit := range units {
 		msgs := make([]core.CoreMessage, 0, len(sources[unit]))
@@ -448,9 +426,6 @@ func BuildTableTimed(messages []core.CoreMessage) (Table, BuildTiming, error) {
 			msgs = append(msgs, messages[at])
 		}
 		table.IDs[unit] = hashUnitProfiled(units[unit], msgs, &timing)
-		legacyStart := time.Now()
-		table.LegacyIDs[unit] = legacyHashUnit(units[unit])
-		timing.LegacyHash += time.Since(legacyStart)
 		for _, at := range sources[unit] {
 			table.UnitOf[at] = unit
 		}
@@ -627,41 +602,6 @@ func hashUnitProfiled(u Unit, source []core.CoreMessage, timing *BuildTiming) st
 		}
 		return out
 	}
-}
-
-// legacyHashUnit reproduces the identity hash used before content-part
-// hashing. Persisted ledger rows still store these hashes, so the server uses
-// this map to translate them to the current identity namespace at render time.
-func legacyHashUnit(u Unit) string {
-	h := sha256.New()
-	switch u.Kind {
-	case KindTool:
-		io.WriteString(h, deref(u.Call.ToolName))
-		io.WriteString(h, canonicalArgsOf(u.Call))
-		if u.Result != nil {
-			h.Write([]byte{1})
-			io.WriteString(h, canonicalToolResultText(*u.Result))
-			for _, seed := range mediaSeeds(*u.Result) {
-				io.WriteString(h, seed)
-			}
-		} else {
-			h.Write([]byte{0})
-		}
-		for _, seed := range mediaSeeds(u.Call) {
-			io.WriteString(h, seed)
-		}
-	default:
-		io.WriteString(h, string(hashContentType(u.Message.ContentType)))
-		if u.Message.ContentType == core.ContentToolResult {
-			io.WriteString(h, canonicalToolResultText(u.Message))
-		} else {
-			io.WriteString(h, unitText(u.Message))
-		}
-		for _, seed := range mediaSeeds(u.Message) {
-			io.WriteString(h, seed)
-		}
-	}
-	return "u_" + hex.EncodeToString(h.Sum(nil))
 }
 
 func canonicalArgsOf(m core.CoreMessage) string {

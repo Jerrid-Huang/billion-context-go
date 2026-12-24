@@ -65,7 +65,6 @@ func newFlatSessionProfiled(source []core.CoreMessage, store *flatStore, billing
 		profile.canonicalize = buildTiming.Canonicalize
 		profile.segmentHash = buildTiming.SegmentHash
 		profile.outerHash = buildTiming.OuterHash
-		profile.legacyHash = buildTiming.LegacyHash
 	}
 	unitTokens := unitTokensForSource(source, table, billing, imageCap)
 	sourceTokens := 0
@@ -136,7 +135,7 @@ func (s *flatSession) renderLockedProfiled(profile *prepareStages) error {
 	if profile != nil {
 		matchStart = time.Now()
 	}
-	ledger := flatledger.New(ledgerBlocksForTable(s.store.snapshot(), s.table))
+	ledger := flatledger.New(s.store.snapshot())
 	view, err := buildFlatViewCleanTableProfiled(s.source, ledger, s.numbering, s.table, s.unitTokens, profile, matchStart)
 	if err != nil {
 		return err
