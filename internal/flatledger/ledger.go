@@ -25,8 +25,7 @@ type Block struct {
 	Summary       string
 	SummaryTokens int
 	Alive         bool
-	// IDValue is the stored opaque block token; zero means "derive the legacy
-	// H(units || last)" for a row loaded from an older build.
+	// IDValue is the stored opaque block token.
 	IDValue Hash
 }
 
@@ -38,23 +37,11 @@ func (b Block) Sequence() []Hash {
 	return out
 }
 
-// ID is the stored block token. New rows store a random token; rows without a
-// stored id fall back to H(units || last), which is how older releases derived
-// it.
+// ID is the stored block token.
 //
 // A parent block stores this value where the child used to be.
 func (b Block) ID() Hash {
-	if b.IDValue != (Hash{}) {
-		return b.IDValue
-	}
-	digest := sha256.New()
-	for _, unit := range b.Units {
-		digest.Write(unit[:])
-	}
-	digest.Write(b.LastID[:])
-	var out Hash
-	copy(out[:], digest.Sum(nil))
-	return out
+	return b.IDValue
 }
 
 // Ledger is the in-memory index over the table. Dead blocks stay addressable by
