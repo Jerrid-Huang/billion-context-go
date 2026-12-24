@@ -42,6 +42,10 @@ type requestTiming struct {
 	render        time.Duration
 	canonicalize  time.Duration
 	canonicalText time.Duration
+	normText      time.Duration
+	stripMarkup   time.Duration
+	canonImage    time.Duration
+	stripSpace    time.Duration
 	segmentHash   time.Duration
 	outerHash     time.Duration
 }
@@ -55,6 +59,10 @@ type prepareStages struct {
 	render        time.Duration
 	canonicalize  time.Duration
 	canonicalText time.Duration
+	normText      time.Duration
+	stripMarkup   time.Duration
+	canonImage    time.Duration
+	stripSpace    time.Duration
 	segmentHash   time.Duration
 	outerHash     time.Duration
 }
@@ -128,7 +136,7 @@ func (s *Server) logTiming(r *http.Request) {
 	if timing == nil || timing.round == 0 {
 		return
 	}
-	s.logf("[timing] scope=%s rounds=%d read=%s parse=%s core=%s prepare=%s split=%s hash=%s canon=%s canon_text=%s seg_hash=%s outer_hash=%s match=%s render=%s encode=%s handoff=%s upload=%s headers=%s total=%s body_bytes=%d in_bytes=%d",
+	s.logf("[timing] scope=%s rounds=%d read=%s parse=%s core=%s prepare=%s split=%s hash=%s canon=%s canon_text=%s norm_text=%s strip_markup=%s canon_image=%s strip_space=%s seg_hash=%s outer_hash=%s match=%s render=%s encode=%s handoff=%s upload=%s headers=%s total=%s body_bytes=%d in_bytes=%d",
 		scopeFromRequest(r), timing.round,
 		phaseAt(timing.read),
 		phaseDelta(timing.parsed, timing.read),
@@ -138,6 +146,10 @@ func (s *Server) logTiming(r *http.Request) {
 		stageDuration(timing.hash),
 		stageDuration(timing.canonicalize),
 		stageDuration(timing.canonicalText),
+		stageDuration(timing.normText),
+		stageDuration(timing.stripMarkup),
+		stageDuration(timing.canonImage),
+		stageDuration(timing.stripSpace),
 		stageDuration(timing.segmentHash),
 		stageDuration(timing.outerHash),
 		stageDuration(timing.match),

@@ -407,6 +407,10 @@ type BuildTiming struct {
 	Hash          time.Duration
 	Canonicalize  time.Duration
 	CanonicalText time.Duration
+	NormText      time.Duration
+	StripMarkup   time.Duration
+	CanonImage    time.Duration
+	StripSpace    time.Duration
 	SegmentHash   time.Duration
 	OuterHash     time.Duration
 }
@@ -776,12 +780,24 @@ func canonicalText(text string) string {
 }
 
 func canonicalTextTimed(text string, timing *BuildTiming) string {
-	start := time.Now()
-	out := canonicalText(text)
-	if timing != nil {
-		timing.CanonicalText += time.Since(start)
+	if timing == nil {
+		return canonicalText(text)
 	}
-	return out
+	totalStart := time.Now()
+	start := time.Now()
+	text = normalizeText(text)
+	timing.NormText += time.Since(start)
+	start = time.Now()
+	text = stripToolMarkup(text)
+	timing.StripMarkup += time.Since(start)
+	start = time.Now()
+	text = canonicalImageText(text)
+	timing.CanonImage += time.Since(start)
+	start = time.Now()
+	text = stripWhitespace(text)
+	timing.StripSpace += time.Since(start)
+	timing.CanonicalText += time.Since(totalStart)
+	return text
 }
 
 // imageHandleRE matches the durable part of a model-facing image handle:

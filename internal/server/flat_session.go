@@ -64,6 +64,10 @@ func newFlatSessionProfiled(source []core.CoreMessage, store *flatStore, billing
 		profile.hash = buildTiming.Hash
 		profile.canonicalize = buildTiming.Canonicalize
 		profile.canonicalText = buildTiming.CanonicalText
+		profile.normText = buildTiming.NormText
+		profile.stripMarkup = buildTiming.StripMarkup
+		profile.canonImage = buildTiming.CanonImage
+		profile.stripSpace = buildTiming.StripSpace
 		profile.segmentHash = buildTiming.SegmentHash
 		profile.outerHash = buildTiming.OuterHash
 	}
