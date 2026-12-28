@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
+
+	"billioncontext/internal/pipeline/protocol"
 )
 
 // laneRound is one decoded upstream round, wire-independent.
@@ -16,11 +20,11 @@ type laneRound struct {
 	Body []byte
 }
 
-// laneWire is the protocol surface of the request path. A lane owns exactly the
-// request parse (its serveX entry), the view render, the body encode, the
-// upstream post, the response decode and the client relay. Everything else -
-// the guards, the round loop, the ACP interception, the overflow fold, the
-// failure accounting and the limit response - is shared by serveTurnLoop.
+// laneWire is the protocol surface of the pipeline request path. A lane owns
+// exactly the request body encode, the upstream post, the response decode and
+// the client relay. Everything else - the guards, the round loop, the ACP
+// interception, the failure accounting and the limit response - is shared by
+// serveTurnLoop.
 type laneWire interface {
 	name() string
 	// Streams reports whether the client asked for a stream.
@@ -46,41 +50,29 @@ type laneWire interface {
 	Limit(turn *preparedTurn) ([]byte, error)
 	// Relay writes a response to the client.
 	Relay(w http.ResponseWriter, status int, header http.Header, body []byte)
-	// Emergency starts the asynchronous compression for this lane.
-	Emergency(w http.ResponseWriter, r *http.Request, turn *preparedTurn, failedChars, status int)
-	// Fold runs the lane's emergency fold synchronously.
-	Fold(r *http.Request, turn *preparedTurn, failedChars int) (int, error)
-	// Replay appends a tool round to a degraded (non-flat) view.
-	Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn, bool, error)
 }
 
-// logRenderedTurn records the rendered exit TokenCount: visible unit and block
-// caches plus the fixed proxy/system/tool overhead. The entry log in
-// prepareFlatTurn carries only source-unit tokens.
+// logRenderedTurn records the rendered view summary: source and message counts,
+// images, request byte limit, and ledger block coverage.
 func (s *Server) logRenderedTurn(turn *preparedTurn) {
 	if turn == nil {
 		return
 	}
-	s.logf("[turn] scope=%s lane=%s source=%d messages=%d source_tokens=%d tokens=%d images=%d max_request_bytes=%d blocks=%d matched=%d unmatched=%d covered=%d",
-		turn.Scope, turn.Lane, len(turn.Source), len(turn.Messages), turn.SourceTokens, turn.TokenCount, turn.imageCount(), turn.ContextLimit,
-		turn.MatchedBlocks+turn.UnmatchedBlocks, turn.MatchedBlocks, turn.UnmatchedBlocks, turn.CoveredMessages)
+	blocks := 0
+	if turn.Pipeline != nil {
+		blocks = len(turn.Pipeline.View.Blocks)
+	}
+	s.logf("[turn] scope=%s lane=%s protocol=%s blocks=%d matched=%d covered=%d",
+		turn.Scope, turn.Lane, turn.Protocol, blocks, turn.MatchedBlocks, turn.CoveredMessages)
 }
 
 // serveTurnLoop is the one request driver: guards, rounds, ACP interception,
-// overflow fold, failure accounting and the final relay. A lane never repeats
-// it.
+// failure accounting and the final relay. A lane never repeats it.
 func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane laneWire, turn *preparedTurn) {
-	if s.asyncEmergency && s.emergencyBusy(w, turn) {
-		return
-	}
-	if s.beingCompressed(w, turn) {
-		return
+	if turn != nil {
+		turn.request = r
 	}
 	s.logRenderedTurn(turn)
-	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency() || turn.overImageLimit()) {
-		lane.Emergency(w, r, turn, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
-		return
-	}
 	if lane.Streams() {
 		lane.Stream(w, r, turn)
 		return
@@ -90,16 +82,66 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 		finalBody   []byte
 		finalStatus int
 		finalHeader http.Header
-		notes       []string
 	)
-	overflowAttempts := 0
 	failedRounds := 0
+	overflowAttempts := 0
 	for round := 1; ; round++ {
 		body, err := lane.Body(turn)
+		failedBodyLen := 0
 		if err != nil {
-			s.logf("[server] build outbound body: %v", err)
-			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound request")
-			return
+			if errors.Is(err, protocol.ErrOutboundTooLarge) {
+				failedBodyLen = pipelineMaxOutboundBytes + 1
+			} else {
+				s.logf("[server] build outbound body: %v", err)
+				writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound request")
+				return
+			}
+		} else {
+			failedBodyLen = len(body)
+		}
+		if pipelineOutboundTooLarge(failedBodyLen) {
+			if s.asyncEmergency {
+				emergencyStart := timingNow()
+				started := s.startPipelineEmergency(r, turn, failedBodyLen, "outbound body limit")
+				recordEmergency(r, timingSince(emergencyStart))
+				if !started {
+					lane.Release(body)
+					writeStart := timingNow()
+					writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "outbound request exceeds 8 MiB and cannot be compressed")
+					recordWrite(r, timingSince(writeStart))
+					return
+				}
+				lane.Release(body)
+				writeStart := timingNow()
+				writeEmergencyResponse(w, http.StatusServiceUnavailable, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				recordWrite(r, timingSince(writeStart))
+				return
+			}
+			if overflowAttempts >= overflowRetryLimit {
+				lane.Release(body)
+				writeEmergencyResponse(w, http.StatusServiceUnavailable, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				return
+			}
+			emergencyStart := timingNow()
+			committed, foldErr := s.runSyncPipelineEmergency(r, turn, failedBodyLen)
+			recordEmergency(r, timingSince(emergencyStart))
+			if foldErr != nil {
+				s.logf("[overflow] compress failed: %v", foldErr)
+			}
+			lane.Release(body)
+			if committed == 0 {
+				writeEmergencyResponse(w, http.StatusServiceUnavailable, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				return
+			}
+			overflowAttempts++
+			rendered, rerr := s.pipelineRender(turn)
+			if rerr != nil {
+				s.logf("[server] re-render after outbound-limit fold: %v", rerr)
+				writeError(w, http.StatusInternalServerError, "api_error", "failed to re-render the request")
+				return
+			}
+			turn = rendered
+			continue
 		}
 		resp, err := lane.Post(r, body)
 		if err != nil {
@@ -118,25 +160,23 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 			return
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			if s.asyncEmergency && emergencyStatus(resp.StatusCode, respBody) {
-				lane.Emergency(w, r, turn, failedChars, resp.StatusCode)
+			if s.maybeStartPipelineEmergency(r, turn, resp.StatusCode, respBody, failedChars) {
+				writeEmergencyResponse(w, http.StatusServiceUnavailable, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
 				return
 			}
-			if isContextOverflow(resp.StatusCode, respBody) && overflowAttempts < overflowRetryLimit {
-				committed, oerr := lane.Fold(r, turn, failedChars)
-				if oerr != nil {
-					s.logf("[overflow] compress failed: %v", oerr)
+			if !s.asyncEmergency && resp.StatusCode != http.StatusTooManyRequests && isContextOverflow(resp.StatusCode, respBody) && overflowAttempts < overflowRetryLimit {
+				committed, foldErr := s.runSyncPipelineEmergency(r, turn, failedChars)
+				if foldErr != nil {
+					s.logf("[overflow] compress failed: %v", foldErr)
 				} else if committed > 0 {
 					overflowAttempts++
-					rendered, rerr := lane.Render(turn)
+					rendered, rerr := s.pipelineRender(turn)
 					if rerr != nil {
 						s.logf("[server] re-render after fold: %v", rerr)
 						writeError(w, http.StatusInternalServerError, "api_error", "failed to re-render the request")
 						return
 					}
 					turn = rendered
-					notes = notes[:0]
-					s.logf("[overflow] retry scope=%s round=%d attempts=%d body_bytes=%d", turn.Scope, round, overflowAttempts, failedChars)
 					continue
 				}
 			}
@@ -150,13 +190,13 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 			return
 		}
 		rnd.Body = respBody
-		if turn.Flat != nil && rnd.ClientTool && len(rnd.Calls) > 0 {
-			_, _ = s.applyFlatRound(turn, rnd.Calls)
-			if stripped := lane.Strip(respBody, match); stripped != nil {
-				rnd.Body = stripped
-			}
-		}
 		if rnd.ClientTool || len(rnd.Calls) == 0 {
+			if rnd.ClientTool && len(rnd.Calls) > 0 && turn != nil && turn.Pipeline != nil {
+				if stripped := lane.Strip(respBody, match); stripped != nil {
+					rnd.Body = stripped
+				}
+			}
+			s.finishPipelineTurn(turn)
 			finalBody, finalStatus, finalHeader = rnd.Body, resp.StatusCode, resp.Header
 			break
 		}
@@ -167,50 +207,42 @@ func (s *Server) serveTurnLoop(w http.ResponseWriter, r *http.Request, lane lane
 				writeError(w, http.StatusInternalServerError, "api_error", "failed to encode loop-limit response")
 				return
 			}
+			s.finishPipelineTurn(turn)
 			finalBody, finalStatus, finalHeader = limit, http.StatusOK, resp.Header
 			break
 		}
-		if turn.Flat != nil {
-			progress, roundNotes := s.applyFlatRound(turn, rnd.Calls)
-			notes = roundNotes
-			if !progress {
-				failedRounds++
-			} else {
-				failedRounds = 0
-			}
-			if failedRounds >= acpFailureLimit {
-				s.logf("[loop] scope=%s round=%d gave up after %d rounds without an committed call", turn.Scope, round, failedRounds)
-				writeError(w, http.StatusInternalServerError, "compression_loop_failed", acpGiveUpMessage)
-				return
-			}
-			turn.Notes = notes
-			rendered, rerr := lane.Render(turn)
-			if rerr != nil {
-				s.logf("[server] re-render after round: %v", rerr)
-				writeError(w, http.StatusInternalServerError, "api_error", "failed to re-render the request")
-				return
-			}
-			turn = rendered
-			continue
-		}
-		replayed, handled, rerr := lane.Replay(turn, rnd.Calls)
-		if rerr != nil {
-			s.logf("[server] replay tool round: %v", rerr)
-			writeError(w, http.StatusInternalServerError, "api_error", "failed to replay the tool round")
+		if turn == nil || turn.Pipeline == nil {
+			s.logf("[loop] scope=%s round=%d missing pipeline session", turnScope(turn), round)
+			writeError(w, http.StatusInternalServerError, "api_error", "request has no pipeline session")
 			return
 		}
-		turn = replayed
-		if !handled {
+		progress, _ := s.applyPipelineRound(turn, rnd.Calls)
+		if !progress {
 			failedRounds++
 		} else {
 			failedRounds = 0
 		}
 		if failedRounds >= acpFailureLimit {
+			s.logf("[loop] scope=%s round=%d gave up after %d rounds without an committed call", turn.Scope, round, failedRounds)
 			writeError(w, http.StatusInternalServerError, "compression_loop_failed", acpGiveUpMessage)
 			return
 		}
+		rendered, rerr := lane.Render(turn)
+		if rerr != nil {
+			s.logf("[server] re-render after round: %v", rerr)
+			writeError(w, http.StatusInternalServerError, "api_error", "failed to re-render the request")
+			return
+		}
+		turn = rendered
 	}
 	lane.Relay(w, finalStatus, finalHeader, finalBody)
+}
+
+func turnScope(turn *preparedTurn) string {
+	if turn == nil {
+		return ""
+	}
+	return turn.Scope
 }
 
 // streamRound is one upstream round of a streaming lane, reduced to what the
@@ -226,11 +258,29 @@ type streamRound struct {
 	// Stop means the driver must return without writing anything else (the
 	// client went away, or the lane already wrote an error frame).
 	Stop bool
+	// Err is a non-empty message when the upstream stream failed after start;
+	// the driver writes the lane's error frame and ends the stream.
+	Err string
+	// ErrBody is the raw upstream error payload for an HTTP 200 in-band error.
+	ErrBody []byte
+}
+
+// streamClientDisconnected reports whether a stream read failure was caused by
+// the downstream client going away, in which case the driver must stop without
+// writing an error frame.
+func streamClientDisconnected(resp *http.Response, readErr error) bool {
+	if errors.Is(readErr, context.Canceled) {
+		return true
+	}
+	if resp != nil && resp.Request != nil && resp.Request.Context().Err() != nil {
+		return true
+	}
+	return false
 }
 
 // streamLane is the streaming half of a lane: post the stream body, read and
 // relay one round, and emit the closing frames. The driver owns the rounds, the
-// ACP interception, the overflow fold, the failure accounting and the limits.
+// ACP interception, the failure accounting and the limits.
 type streamLane interface {
 	// StreamBody encodes the current view with stream=true.
 	StreamBody(turn *preparedTurn) ([]byte, error)
@@ -250,61 +300,119 @@ type streamLane interface {
 }
 
 // serveStreamLoop is the one streaming driver: guards, rounds, ACP
-// interception, overflow fold, accounting and limits. A lane only posts the
-// body, reads and relays one round and writes the closing frames.
+// interception, accounting and limits. A lane only posts the body, reads and
+// relays one round and writes the closing frames.
 func (s *Server) serveStreamLoop(w http.ResponseWriter, r *http.Request, lane laneWire, stream streamLane, turn *preparedTurn) {
-	if s.asyncEmergency && s.emergencyBusy(w, turn) {
-		return
-	}
-	if s.beingCompressed(w, turn) {
-		return
-	}
-	if s.asyncEmergency && (turn.overContext() || turn.overDirectEmergency() || turn.overImageLimit()) {
-		lane.Emergency(w, r, turn, emergencyFailedChars(turn), http.StatusRequestEntityTooLarge)
-		return
-	}
 	var (
 		started bool
 		err     error
 	)
 	flusher, _ := w.(http.Flusher)
-	overflowAttempts := 0
 	failedRounds := 0
+	overflowAttempts := 0
 	for round := 1; ; round++ {
 		body, buildErr := stream.StreamBody(turn)
+		failedBodyLen := 0
 		if buildErr != nil {
-			s.logf("[server] build streaming outbound body: %v", buildErr)
-			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound request")
-			return
+			if errors.Is(buildErr, protocol.ErrOutboundTooLarge) {
+				failedBodyLen = pipelineMaxOutboundBytes + 1
+			} else {
+				s.logf("[server] build streaming outbound body: %v", buildErr)
+				if started {
+					stream.Fail(w, flusher, "failed to build outbound request")
+				} else {
+					writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound request")
+				}
+				return
+			}
+		} else {
+			failedBodyLen = len(body)
 		}
-		bodyChars := len(body)
+		if pipelineOutboundTooLarge(failedBodyLen) {
+			if s.asyncEmergency {
+				handled := s.startPipelineEmergency(r, turn, failedBodyLen, "outbound body limit")
+				lane.Release(body)
+				if started {
+					stream.Fail(w, flusher, "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				} else if handled {
+					writeEmergencyResponse(w, http.StatusServiceUnavailable, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				} else {
+					writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "outbound request exceeds 8 MiB and cannot be compressed")
+				}
+				return
+			}
+			if overflowAttempts >= overflowRetryLimit {
+				lane.Release(body)
+				if started {
+					stream.Fail(w, flusher, "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				} else {
+					writeEmergencyResponse(w, http.StatusServiceUnavailable, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				}
+				return
+			}
+			committed, foldErr := s.runSyncPipelineEmergency(r, turn, failedBodyLen)
+			if foldErr != nil {
+				s.logf("[overflow] compress failed: %v", foldErr)
+			}
+			lane.Release(body)
+			if committed == 0 {
+				if started {
+					stream.Fail(w, flusher, "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				} else {
+					writeEmergencyResponse(w, http.StatusServiceUnavailable, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				}
+				return
+			}
+			overflowAttempts++
+			rendered, rerr := s.pipelineRender(turn)
+			if rerr != nil {
+				s.logf("[server] re-render after outbound-limit fold: %v", rerr)
+				if started {
+					stream.Fail(w, flusher, "the compression loop could not render the compressed request")
+				} else {
+					writeError(w, http.StatusInternalServerError, "api_error", "failed to re-render the request")
+				}
+				return
+			}
+			turn = rendered
+			continue
+		}
 		resp, postErr := stream.Open(r, body)
+		failedChars := len(body)
 		lane.Release(body)
 		if postErr != nil {
 			s.logf("[server] streaming upstream request: %v", postErr)
-			s.writeUpstreamFailure(w, postErr)
+			if started {
+				stream.Fail(w, flusher, "upstream request failed")
+			} else {
+				s.writeUpstreamFailure(w, postErr)
+			}
 			return
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			errBody, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			if s.asyncEmergency && emergencyStatus(resp.StatusCode, errBody) {
-				lane.Emergency(w, r, turn, bodyChars, resp.StatusCode)
+			startedEmergency := s.maybeStartPipelineEmergency(r, turn, resp.StatusCode, errBody, failedChars)
+			if started {
+				stream.Fail(w, flusher, "upstream request failed")
+				return
+			} else if startedEmergency {
+				writeEmergencyResponse(w, http.StatusServiceUnavailable, emergencyBusyAfter, "being_compressed", "beingCompressed: this conversation is being compressed; retry after 30 seconds")
 				return
 			}
-			if isContextOverflow(resp.StatusCode, errBody) && overflowAttempts < overflowRetryLimit {
-				committed, foldErr := lane.Fold(r, turn, bodyChars)
+			if !started && !s.asyncEmergency && resp.StatusCode != http.StatusTooManyRequests && isContextOverflow(resp.StatusCode, errBody) && overflowAttempts < overflowRetryLimit {
+				committed, foldErr := s.runSyncPipelineEmergency(r, turn, failedChars)
 				if foldErr != nil {
 					s.logf("[overflow] compress failed: %v", foldErr)
 				} else if committed > 0 {
 					overflowAttempts++
-					turn, err = lane.Render(turn)
-					if err != nil {
-						s.logf("[overflow] render failed: %v", err)
-						writeError(w, http.StatusInternalServerError, "api_error", "failed to render the compressed request")
+					rendered, rerr := s.pipelineRender(turn)
+					if rerr != nil {
+						s.logf("[server] re-render after fold: %v", rerr)
+						writeError(w, http.StatusInternalServerError, "api_error", "failed to re-render the request")
 						return
 					}
-					s.logf("[overflow] retry scope=%s attempts=%d lane=%s", turn.Scope, overflowAttempts, lane.name())
+					turn = rendered
 					continue
 				}
 			}
@@ -320,52 +428,72 @@ func (s *Server) serveStreamLoop(w http.ResponseWriter, r *http.Request, lane la
 		if rnd.Stop {
 			return
 		}
+		if len(rnd.ErrBody) > 0 {
+			if s.maybeStartPipelineEmergency(r, turn, http.StatusOK, rnd.ErrBody, failedChars) {
+				stream.Fail(w, flusher, "beingCompressed: this conversation is being compressed; retry after 30 seconds")
+				return
+			}
+			if !s.asyncEmergency && isContextOverflow(http.StatusOK, rnd.ErrBody) && overflowAttempts < overflowRetryLimit {
+				committed, foldErr := s.runSyncPipelineEmergency(r, turn, failedChars)
+				if foldErr != nil {
+					s.logf("[overflow] compress failed: %v", foldErr)
+				} else if committed > 0 {
+					overflowAttempts++
+					rendered, rerr := s.pipelineRender(turn)
+					if rerr != nil {
+						s.logf("[server] re-render after fold: %v", rerr)
+						stream.Fail(w, flusher, "the compression loop could not render the compressed request")
+						return
+					}
+					turn = rendered
+					continue
+				}
+			}
+			message := upstreamErrorMessage(rnd.ErrBody)
+			if message == "" {
+				message = rnd.Err
+			}
+			if message == "" {
+				message = "upstream stream error"
+			}
+			s.logf("[server] streaming upstream error: %s", message)
+			stream.Fail(w, flusher, message)
+			return
+		}
+		if rnd.Err != "" {
+			s.logf("[server] streaming upstream: %s", rnd.Err)
+			stream.Fail(w, flusher, rnd.Err)
+			return
+		}
 		acpOnly := len(rnd.Calls) > 0 && !rnd.ClientTool
 		if !acpOnly {
-			if rnd.ClientTool && len(rnd.Calls) > 0 && turn.Flat != nil {
-				_, _ = s.applyFlatRound(turn, rnd.Calls)
-			}
+			s.finishPipelineTurn(turn)
 			stream.Finish(w, flusher, turn)
 			return
 		}
 		if round >= s.maxRounds {
+			s.finishPipelineTurn(turn)
 			stream.FinishLimit(w, flusher, turn)
 			return
 		}
-		if turn.Flat != nil {
-			progress, roundNotes := s.applyFlatRound(turn, rnd.Calls)
-			if !progress {
-				failedRounds++
-			} else {
-				failedRounds = 0
-			}
-			if failedRounds >= acpFailureLimit {
-				stream.Fail(w, flusher, acpGiveUpMessage)
-				return
-			}
-			turn.Notes = roundNotes
-			turn, err = lane.Render(turn)
-			if err != nil {
-				s.logf("[compression] render failed: %v", err)
-				stream.Fail(w, flusher, "the compression loop could not render the compressed request")
-				return
-			}
-			continue
-		}
-		next, progress, replayErr := lane.Replay(turn, rnd.Calls)
-		if replayErr != nil {
-			s.logf("[compression] replay failed: %v", replayErr)
+		if turn == nil || turn.Pipeline == nil {
 			stream.Fail(w, flusher, "the compression loop could not rebuild the request")
 			return
 		}
-		turn = next
-		if progress {
-			failedRounds = 0
-		} else {
+		progress, _ := s.applyPipelineRound(turn, rnd.Calls)
+		if !progress {
 			failedRounds++
+		} else {
+			failedRounds = 0
 		}
 		if failedRounds >= acpFailureLimit {
 			stream.Fail(w, flusher, acpGiveUpMessage)
+			return
+		}
+		turn, err = lane.Render(turn)
+		if err != nil {
+			s.logf("[compression] render failed: %v", err)
+			stream.Fail(w, flusher, "the compression loop could not render the compressed request")
 			return
 		}
 	}

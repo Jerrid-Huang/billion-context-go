@@ -69,7 +69,7 @@ const consoleHTML = `<!doctype html>
 <section class="box wide"><h2 data-i18n="requests">requests</h2><div id="requests">-</div></section>
 <section class="box wide"><h2 data-i18n="logs">logs</h2><div id="loghead">-</div><div id="logview" class="logview"><div id="logrows"></div></div></section>
 <section class="box wide"><h2 data-i18n="api">api</h2><div><a href="/__bili/health">health</a> <a href="/__bili/stats">stats</a> <a href="/__bili/upstreams">upstreams</a> <a href="/__bili/logs">logs</a></div></section>
-<section class="box wide"><h2 data-i18n="settings">settings</h2><div class="meta" id="set-path">-</div><div class="settings"><label><span data-i18n="agentRetention">agent retention (ms)</span> <input id="set-retention" type="number" min="1000" max="600000" step="1000" inputmode="numeric"></label><label><span data-i18n="contextTarget">target K (tokens)</span> <input id="set-target" type="number" min="1024" max="4000000" step="1024" inputmode="numeric"></label><button id="set-save" type="button" data-i18n="save">save</button><span class="meta" id="set-note"></span></div></section>
+<section class="box wide"><h2 data-i18n="settings">settings</h2><div class="meta" id="set-path">-</div><div class="settings"><label><span data-i18n="agentRetention">agent retention (ms)</span> <input id="set-retention" type="number" min="1000" max="600000" step="1000" inputmode="numeric"></label><button id="set-save" type="button" data-i18n="save">save</button><span class="meta" id="set-note"></span></div></section>
 </main>
 <script>
 (function () {
@@ -213,14 +213,10 @@ const consoleHTML = `<!doctype html>
     if (view.errors.stats) { fail("metrics", view.errors.stats); return; }
     var totals = (view.stats || {}).totals || {};
     var cards = [
-      [t("mode"), view.mode || "-"],
-      [t("requests"), compact(totals.requests)],
       [t("input"), compact(totals.inputTokens)],
-      [t("cached"), compact(totals.cachedTokens)],
       [t("output"), compact(totals.outputTokens)],
-      [t("hit"), pct((view.stats || {}).metrics ? view.stats.metrics.cacheHitPct : null)],
-      [t("folds"), compact(totals.folds)],
-      [t("compressed"), compact(totals.compressedTokens)]
+      [t("cached"), compact(totals.cachedTokens)],
+      [t("hit"), pct((view.stats || {}).metrics ? view.stats.metrics.cacheHitPct : null)]
     ];
     show("metrics", cards.map(function (card) { return metric(card[0], card[1]); }).join(""));
     renderMode();
@@ -251,14 +247,12 @@ const consoleHTML = `<!doctype html>
   function fillSettings() {
     var s = view.settings || {};
     if (document.activeElement !== $("set-retention")) $("set-retention").value = s.agentRetentionMs || "";
-    if (document.activeElement !== $("set-target")) $("set-target").value = s.contextTarget || "";
     $("set-path").textContent = s.path ? String(s.path) : "";
   }
 
   function saveSettings() {
     var body = {
-      agentRetentionMs: Number($("set-retention").value),
-      contextTarget: Number($("set-target").value)
+      agentRetentionMs: Number($("set-retention").value)
     };
     fetch("/__bili/settings", {
       method: "POST",
@@ -305,11 +299,11 @@ const consoleHTML = `<!doctype html>
       return [
         esc(job.scope || "-"), esc(job.key || "-"),
         esc(stamp(job.started)), esc(num(job.ageSeconds)) + "s",
-        esc(compact(job.contextTokens)), esc(num(job.inflight))
+        esc(num(job.inflight))
       ];
     });
     show("emergency", "<div>" + esc(t("active")) + ": " + esc(num(jobs.length)) + "</div>" +
-      table([t("scope"), t("key"), t("started"), t("age"), t("context"), t("inflight")], rows));
+      table([t("scope"), t("key"), t("started"), t("age"), t("inflight")], rows));
   }
 
   function renderRequests() {

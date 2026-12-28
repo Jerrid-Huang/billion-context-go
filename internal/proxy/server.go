@@ -16,17 +16,15 @@ import (
 	"time"
 
 	bcserver "billioncontext/internal/server"
-	"billioncontext/internal/storage"
 )
 
 // Version is reported by the CLI and the health endpoint.
-const Version = "0.1.1"
+const Version = "0.1.2"
 
 // Options configures the proxy server.
 type Options struct {
 	Host         string
 	Port         int
-	Store        *storage.Store
 	Logf         func(format string, args ...any)
 	RoundTripper http.RoundTripper
 	// Messages, when set, handles model requests that need compression. Paths

@@ -16,10 +16,6 @@ const (
 	// after a response; the ceiling keeps a stale view from outliving a session.
 	settingsRetentionMinMS = 1000
 	settingsRetentionMaxMS = 600000
-	// settingsTargetMinTokens and settingsTargetMaxTokens bound the context
-	// target K the console accepts.
-	settingsTargetMinTokens = 1024
-	settingsTargetMaxTokens = 4000000
 )
 
 // agentRetention is the live agent-mode retention window.
@@ -42,24 +38,11 @@ func (s *Server) setAgentRetention(window time.Duration) {
 	s.agentRetentionNS.Store(int64(window))
 }
 
-// contextTargetK is the input length the nudge and the tail note ask the model
-// to stay under.
-func (s *Server) contextTargetK() int {
-	if s == nil {
-		return contextUsageTargetTokens
-	}
-	if v := s.contextTarget.Load(); v > 0 {
-		return int(v)
-	}
-	return contextUsageTargetTokens
-}
-
 // settingsPayload is the shared GET/POST answer.
 func (s *Server) settingsPayload() map[string]any {
 	return map[string]any{
 		"ok":               true,
 		"agentRetentionMs": s.agentRetention().Milliseconds(),
-		"contextTarget":    s.contextTargetK(),
 		"path":             s.settingsPath,
 	}
 }
@@ -79,7 +62,6 @@ func (s *Server) serveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		var body struct {
 			AgentRetentionMS *int `json:"agentRetentionMs"`
-			ContextTarget    *int `json:"contextTarget"`
 		}
 		if err := jsonkit.Unmarshal(raw, &body); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON: "+err.Error())
@@ -89,30 +71,21 @@ func (s *Server) serveSettings(w http.ResponseWriter, r *http.Request) {
 		if body.AgentRetentionMS != nil {
 			retentionMS = *body.AgentRetentionMS
 		}
-		target := s.contextTargetK()
-		if body.ContextTarget != nil {
-			target = *body.ContextTarget
-		}
 		if retentionMS < settingsRetentionMinMS || retentionMS > settingsRetentionMaxMS {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("agentRetentionMs must be between %d and %d", settingsRetentionMinMS, settingsRetentionMaxMS))
 			return
 		}
-		if target < settingsTargetMinTokens || target > settingsTargetMaxTokens {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("contextTarget must be between %d and %d", settingsTargetMinTokens, settingsTargetMaxTokens))
-			return
-		}
-		if err := s.persistSettings(retentionMS, target); err != nil {
+		if err := s.persistSettings(retentionMS); err != nil {
 			writeError(w, http.StatusInternalServerError, "server_error", "cannot write "+s.settingsPath+": "+err.Error())
 			return
 		}
 		s.setAgentRetention(time.Duration(retentionMS) * time.Millisecond)
-		s.contextTarget.Store(int64(target))
 		if s.logf != nil {
 			path := s.settingsPath
 			if path == "" {
 				path = "(not persisted: no user config directory)"
 			}
-			s.logf("[settings] agentRetention=%dms contextTarget=%d path=%s", retentionMS, target, path)
+			s.logf("[settings] agentRetention=%dms path=%s", retentionMS, path)
 		}
 		writeJSON(w, http.StatusOK, s.settingsPayload())
 	default:
@@ -123,7 +96,7 @@ func (s *Server) serveSettings(w http.ResponseWriter, r *http.Request) {
 
 // persistSettings writes the user settings file. An empty path means the OS has
 // no user config directory; the change still applies to this process.
-func (s *Server) persistSettings(retentionMS, target int) error {
+func (s *Server) persistSettings(retentionMS int) error {
 	if s.settingsPath == "" {
 		return nil
 	}
@@ -131,6 +104,5 @@ func (s *Server) persistSettings(retentionMS, target int) error {
 	defer s.settingsMu.Unlock()
 	return config.SaveSettings(s.settingsPath, config.Settings{
 		AgentRetentionMS: retentionMS,
-		ContextTarget:    target,
 	})
 }

@@ -3,124 +3,13 @@ package server
 import (
 	"billioncontext/internal/jsonkit"
 	"bytes"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"billioncontext/internal/acp"
-	"billioncontext/internal/wire/google"
 )
-
-// ServeGoogle handles Gemini generateContent and streamGenerateContent
-// requests, applying the summary planner and synthesizing the wire format the
-// client asked for.
-func (s *Server) ServeGoogle(w http.ResponseWriter, r *http.Request) {
-	body, err := readClientBody(r)
-	if err != nil {
-		var maxBytes *http.MaxBytesError
-		if errors.As(err, &maxBytes) {
-			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds 100 MiB")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
-		return
-	}
-
-	markRead(r, len(body))
-	defer releaseClientBody(body)
-
-	// DecodeRequest parses the body once; the returned Raw slices alias body.
-	req, rawBody, err := google.DecodeRequest(body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
-		return
-	}
-	markParsed(r)
-
-	model := googleModelFromPath(r.URL.Path)
-	flat := google.GoogleToCore(req)
-	restoreOutputBudget(r, model, rawBody)
-	markCore(r)
-	turn := s.prepareTurnTimed(requestTimingOf(r), scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
-	markPrepared(r)
-	turn.PluginMode = s.pluginModeFromRequest(r)
-	var googleNames []string
-	for _, tool := range req.Tools {
-		for _, declaration := range tool.FunctionDeclarations {
-			if declaration.Name != nil {
-				googleNames = append(googleNames, *declaration.Name)
-			}
-		}
-	}
-	turn.BiliFixedTokens = s.biliFixedTokens(flat.Msgs, "google", acp.NoteMode(googleNames), turn.PluginMode)
-
-	s.serveGoogleTurn(w, r, turn, rawBody, model, flat.SystemText)
-}
-
-// serveGoogleTurn rebuilds the outbound Gemini request, runs the ACP tool loop
-// against the non-streaming upstream endpoint, and renders the final reply in
-// the shape the client requested.
-func (s *Server) serveGoogleTurn(w http.ResponseWriter, r *http.Request, turn *preparedTurn, rawBody map[string]jsonkit.RawMessage, model, clientSystem string) {
-	lane := &googleLane{
-		s:             s,
-		rawBody:       rawBody,
-		model:         model,
-		clientSystem:  clientSystem,
-		staticSystem:  turn.System,
-		upstreamPath:  googleUpstreamPath(r.URL.Path),
-		upstreamQuery: googleUpstreamQuery(r.URL.Query()),
-		streamed:      googleClientStreams(r),
-	}
-	rendered, rerr := lane.Render(turn)
-	if rerr != nil {
-		s.logf("[server] render google view: %v", rerr)
-		writeError(w, http.StatusInternalServerError, "api_error", "failed to render the request")
-		return
-	}
-	s.serveTurnLoop(w, r, lane, rendered)
-}
-
-// buildGoogleOutboundBody starts from the client's raw body so unrelated fields
-// (generationConfig, safetySettings, metadata, ...) survive untouched, then
-// overrides only contents, systemInstruction, and tools. The encoder writes the
-// request straight out, so the raw body is never unescaped or re-marshalled as
-// a whole, and the streaming options are dropped because the upstream request
-// always targets the non-streaming endpoint.
-func (s *Server) buildGoogleOutboundBody(rawBody map[string]jsonkit.RawMessage, contents []google.GoogleContent, clientSystem, staticSystem string, pluginMode bool) ([]byte, error) {
-	var systemInstruction, tools jsonkit.RawMessage
-	if system := googleSystemText(clientSystem, staticSystem); system != "" {
-		encoded, err := jsonkit.Marshal(map[string]any{
-			"parts": []any{map[string]any{"text": system}},
-		})
-		if err != nil {
-			return nil, err
-		}
-		systemInstruction = encoded
-	}
-	if !pluginMode {
-		encoded, err := s.googleOutboundTools(rawBody["tools"])
-		if err != nil {
-			return nil, err
-		}
-		tools = encoded
-	}
-	return google.EncodeRequestBody(rawBody, contents, systemInstruction, tools)
-}
-
-// googleSystemText joins the client system text (first) with the static
-// compression prompt (second).
-func googleSystemText(clientSystem, staticSystem string) string {
-	if staticSystem == "" {
-		return clientSystem
-	}
-	combined := staticSystem + SystemBoundaryNote
-	if clientSystem == "" {
-		return combined
-	}
-	return combined + "\n\n" + clientSystem
-}
 
 // recordGoogleUsage feeds one completed Gemini response into the stats.
 func (s *Server) recordGoogleUsage(body []byte) {
@@ -214,14 +103,14 @@ func stripRetiredGoogleDeclarations(raw jsonkit.RawMessage) (jsonkit.RawMessage,
 // needs for tool-loop decisions.
 type googleResponseContent struct {
 	Candidates []struct {
-		Content *google.GoogleContent `json:"content"`
+		Content *googleUpstreamContent `json:"content"`
 	} `json:"candidates"`
 }
 
 // inspectGoogleResponse extracts the first candidate's content and the ACP
 // calls it contains. clientTool reports a function call the lane must not
 // execute locally; both kinds may appear in one response.
-func (s *Server) inspectGoogleResponse(body []byte, isACP func(string) bool) (*google.GoogleContent, []acpCall, bool, error) {
+func (s *Server) inspectGoogleResponse(body []byte, isACP func(string) bool) (*googleUpstreamContent, []acpCall, bool, error) {
 	var parsed googleResponseContent
 	if err := jsonkit.Unmarshal(body, &parsed); err != nil {
 		return nil, nil, false, err
@@ -315,33 +204,6 @@ func stripGoogleACPParts(body []byte, isACP func(string) bool) []byte {
 	return encoded
 }
 
-// googleContentForReplay copies the upstream model content into a fresh
-// content so the lane can append it to the outbound conversation.
-func googleContentForReplay(content *google.GoogleContent) google.GoogleContent {
-	return google.GoogleContent{
-		Role:         googleStrPtr("model"),
-		Parts:        content.Parts,
-		PartsPresent: true,
-		Extra:        content.Extra,
-	}
-}
-
-// googleFunctionResponsePart renders one executed tool result as a Gemini
-// functionResponse part.
-func googleFunctionResponsePart(name, text string) google.GooglePart {
-	response, err := jsonkit.Marshal(map[string]string{"result": text})
-	if err != nil {
-		response = jsonkit.RawMessage(`{"result":"tool execution failed"}`)
-	}
-	return google.GooglePart{
-		FunctionResponse: &google.GoogleFunctionResponse{
-			Name:     googleStrPtr(name),
-			Response: response,
-		},
-		FunctionResponsePresent: true,
-	}
-}
-
 // googleLimitResponse builds a synthetic Gemini response for the round limit.
 func googleLimitResponse(rounds int) ([]byte, error) {
 	text := fmt.Sprintf("The compression loop reached its %d-round limit before the model stopped requesting ACP tools. No further tool calls were executed; the conversation state has been saved. Continue with your current task.", rounds)
@@ -357,25 +219,6 @@ func googleLimitResponse(rounds int) ([]byte, error) {
 			},
 		},
 	})
-}
-
-// googleModelFromPath extracts the model name from
-// .../models/<model>:generateContent style paths.
-func googleModelFromPath(path string) string {
-	const marker = "/models/"
-	var rest string
-	switch {
-	case strings.Contains(path, marker):
-		rest = path[strings.LastIndex(path, marker)+len(marker):]
-	case strings.HasPrefix(path, "models/"):
-		rest = strings.TrimPrefix(path, "models/")
-	default:
-		return ""
-	}
-	if colon := strings.IndexByte(rest, ':'); colon >= 0 {
-		rest = rest[:colon]
-	}
-	return rest
 }
 
 // googleUpstreamPath maps the streaming entrypoint onto its non-streaming
@@ -405,8 +248,4 @@ func googleClientStreams(r *http.Request) bool {
 		return true
 	}
 	return strings.EqualFold(r.URL.Query().Get("alt"), "sse")
-}
-
-func googleStrPtr(value string) *string {
-	return &value
 }

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"billioncontext/internal/config"
+	"billioncontext/internal/pipeline/ledger"
+	pipelinestore "billioncontext/internal/pipeline/store"
 	"billioncontext/internal/proxy"
 	"billioncontext/internal/server"
 	"billioncontext/internal/storage"
@@ -39,6 +41,34 @@ func run(args []string) error {
 	default:
 		return fmt.Errorf("unknown command %q (expected start or version)", args[0])
 	}
+}
+
+// startupPersistence is the storage surface startup needs to seed the server
+// and to persist new-ledger blocks and stats.
+type startupPersistence interface {
+	server.StatsStore
+	pipelinestore.DB
+	LoadPipelineBlocks(ctx context.Context) ([]ledger.Block, error)
+	LoadStats(ctx context.Context) (storage.Stats, error)
+}
+
+// loadStartupOptions loads the persisted pipeline ledger and stats and wires
+// them into opts. It performs no network access of its own.
+func loadStartupOptions(ctx context.Context, store startupPersistence, opts server.Options, logf func(format string, args ...any)) (server.Options, error) {
+	pipelineBlocks, err := store.LoadPipelineBlocks(ctx)
+	if err != nil {
+		return opts, fmt.Errorf("load pipeline ledger: %w", err)
+	}
+	logf("[pipeline] loaded blocks=%d", len(pipelineBlocks))
+	stats, err := store.LoadStats(ctx)
+	if err != nil {
+		return opts, fmt.Errorf("load stats: %w", err)
+	}
+	opts.Stats = stats
+	opts.StatsStore = store
+	opts.PipelineBlocks = pipelineBlocks
+	opts.PipelineStore = store
+	return opts, nil
 }
 
 func start(args []string) error {
@@ -103,30 +133,18 @@ func start(args []string) error {
 	if userSettings.AgentRetentionMS > 0 {
 		retentionMS = userSettings.AgentRetentionMS
 	}
-	flatBlocks, err := store.LoadUnitBlocks(ctx)
-	if err != nil {
-		return fmt.Errorf("load unit ledger: %w", err)
-	}
-	logf("[flat] engine enabled, loading the unit ledger")
-	stats, err := store.LoadStats(ctx)
-	if err != nil {
-		return fmt.Errorf("load stats: %w", err)
-	}
-	messages, err := server.New(server.Options{
+	opts, err := loadStartupOptions(ctx, store, server.Options{
 		Logf:              logf,
 		Logs:              logs,
-		ImageBilling:      runtime.ImageBilling,
-		ImageTokenCap:     runtime.ImageTokenCap,
 		MessageTimestamps: &runtime.MessageTimestamps,
 		AgentMode:         runtime.AgentMode,
 		AgentRetention:    time.Duration(retentionMS) * time.Millisecond,
-		ContextTarget:     userSettings.ContextTarget,
 		SettingsPath:      settingsPath,
-		Stats:             stats,
-		StatsStore:        store,
-		FlatBlocks:        flatBlocks,
-		FlatStore:         store,
-	})
+	}, logf)
+	if err != nil {
+		return err
+	}
+	messages, err := server.New(opts)
 	if err != nil {
 		return err
 	}

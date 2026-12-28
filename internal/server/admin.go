@@ -9,7 +9,7 @@ import (
 )
 
 // serverVersion is reported by the management endpoints.
-const serverVersion = "0.1.1"
+const serverVersion = "0.1.2"
 
 // ServeManagement routes the process-level management surface.
 func (s *Server) ServeManagement(w http.ResponseWriter, r *http.Request) {
@@ -88,23 +88,22 @@ func (s *Server) serveStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// emergencyJobs lists the background folds that currently hold a conversation.
-// A request rejected with being_compressed points here: the job it names is the
-// only record of why the conversation is unavailable.
+// emergencyJobs lists the new pipeline's running background emergency jobs.
 func (s *Server) emergencyJobs() []map[string]any {
-	out := []map[string]any{}
-	if s.emergency == nil {
-		return out
-	}
+	views := s.pipelineEmergencyJobs.snapshot()
 	now := time.Now()
-	for _, job := range s.emergency.snapshot() {
+	out := make([]map[string]any, 0, len(views))
+	for _, view := range views {
+		age := int(now.Sub(view.Started).Seconds())
+		if age < 0 {
+			age = 0
+		}
 		out = append(out, map[string]any{
-			"scope":         job.Scope,
-			"key":           job.Key,
-			"started":       job.Started.Format(time.RFC3339),
-			"ageSeconds":    int(now.Sub(job.Started).Seconds()),
-			"contextTokens": job.SourceTokens,
-			"inflight":      s.inflightCount(job.Scope),
+			"scope":      view.Scope,
+			"key":        view.Key,
+			"started":    view.Started.UTC().Format(time.RFC3339Nano),
+			"ageSeconds": age,
+			"inflight":   s.inflightCount(view.Scope),
 		})
 	}
 	return out
@@ -112,15 +111,14 @@ func (s *Server) emergencyJobs() []map[string]any {
 
 func statsMetrics(totals storage.Stats) map[string]any {
 	return map[string]any{
-		"requests":         totals.Requests,
-		"input":            totals.InputTokens,
-		"inputTokens":      totals.InputTokens,
-		"cached":           totals.CachedTokens,
-		"cachedTokens":     totals.CachedTokens,
-		"output":           totals.OutputTokens,
-		"outputTokens":     totals.OutputTokens,
-		"cacheHitPct":      cacheHitPct(totals.InputTokens, totals.CachedTokens),
-		"folds":            totals.Folds,
-		"compressedTokens": totals.CompressedTokens,
+		"input":          totals.InputTokens,
+		"inputTokens":    totals.InputTokens,
+		"cached":         totals.CachedTokens,
+		"cachedTokens":   totals.CachedTokens,
+		"uncached":       totals.UncachedTokens(),
+		"uncachedTokens": totals.UncachedTokens(),
+		"output":         totals.OutputTokens,
+		"outputTokens":   totals.OutputTokens,
+		"cacheHitPct":    cacheHitPct(totals.InputTokens, totals.CachedTokens),
 	}
 }

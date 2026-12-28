@@ -3,7 +3,7 @@
 // The Go proxy is ATTACH-ONLY: this module never spawns, rotates or
 // health-manages a proxy process. It only owns the two host-side surfaces a
 // thin adapter needs:
-//   1. register the proxy's manifest tools (compress/decompress/acp_status/...)
+//   1. register the proxy's manifest tools (compress/decompress/delete/search_context)
 //      into dsh's native tool registry, retrying the manifest fetch in the
 //      background until it succeeds;
 //   2. install the shared global-fetch rewrite so model-API requests reach
@@ -35,6 +35,7 @@ import {
   modelFromBody,
   pluginHeaderExtrasFromEnv,
   pluginHeaders,
+  restoreClampedOutputLimit,
   resolveProxyOrigin
 } from "../core.js";
 import type { GoProxyManifest, GoProxyTool } from "../protocol.js";
@@ -58,7 +59,7 @@ export type DshAgent = {
         id?: unknown;
         /** dsh exposes the live request header config here; the reference
          *  adapter reads provider/model from it (#2381). */
-        requestHeader?: () => { config?: { provider?: unknown; model?: unknown } } | undefined;
+        requestHeader?: () => { config?: { provider?: unknown; model?: unknown; maxTokens?: unknown } } | undefined;
       }
     | undefined;
 };
@@ -367,18 +368,33 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
   /** Provider/model the host is currently using: the session's live request
    *  header first, the global default selection as fallback (#2381). Every
    *  miss is non-fatal \u2014 the proxy just keeps its configured limit. */
-  const modelTarget = (): { provider?: string; model?: string } => {
+  const requestConfig = (): { provider?: unknown; model?: unknown; maxTokens?: unknown } | undefined => {
     try {
-      const header = ctx.agents?.currentInitiator?.()?.session?.requestHeader?.();
-      const config = header?.config;
-      if (typeof config?.provider === "string" || typeof config?.model === "string") {
-        return {
-          ...(typeof config?.provider === "string" ? { provider: config.provider } : {}),
-          ...(typeof config?.model === "string" ? { model: config.model } : {})
-        };
-      }
+      return ctx.agents?.currentInitiator?.()?.session?.requestHeader?.()?.config;
     } catch {
-      // disposed scope: fall through to the global default
+      return undefined;
+    }
+  };
+
+  /** The output budget the harness intended for this agent request, before
+   *  pi-ai's context clamp shrinks it below what the compressed Bili request
+   *  can actually spend. */
+  const configuredOutputLimit = (model: string | undefined): number | undefined => {
+    const fromRequest = requestConfig()?.maxTokens;
+    if (typeof fromRequest === "number" && Number.isFinite(fromRequest) && fromRequest > 0) {
+      return Math.floor(fromRequest);
+    }
+    const fromModel = cachedModelInfo(model)?.maxOutput;
+    return typeof fromModel === "number" && Number.isFinite(fromModel) && fromModel > 0 ? fromModel : undefined;
+  };
+
+  const modelTarget = (): { provider?: string; model?: string } => {
+    const config = requestConfig();
+    if (typeof config?.provider === "string" || typeof config?.model === "string") {
+      return {
+        ...(typeof config?.provider === "string" ? { provider: config.provider } : {}),
+        ...(typeof config?.model === "string" ? { model: config.model } : {})
+      };
     }
     try {
       const selection = defaultModelService()?.currentSelection?.();
@@ -419,6 +435,14 @@ export async function apply(ctx: DshPluginContext): Promise<DshPluginCleanup | v
     // before the local tools exist the proxy serves wire mode, which is
     // still better than bypassing compression entirely.
     origin: () => (active ? origin : undefined),
+    rewriteBody: (_url, body) => {
+      if (!active) return undefined;
+      if (currentInitiatorId(ctx) === undefined) return undefined;
+      const model = modelFromBody(body);
+      const configured = configuredOutputLimit(model);
+      if (configured === undefined) return undefined;
+      return restoreClampedOutputLimit(body, configured);
+    },
     headers: (_url, init) => {
       // Hold plugin headers until the tools are registered: the headers
       // flip the Go proxy into plugin mode, which suppresses its own tool

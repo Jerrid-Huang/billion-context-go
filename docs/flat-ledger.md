@@ -1,5 +1,12 @@
 # Flat unit ledger
 
+> **Superseded (historical).** This document describes the retired flat ledger
+> engine and its old hash-normalization/dead-block semantics. The current
+> implementation follows [pipeline-redesign-spec.md](pipeline-redesign-spec.md):
+> raw 32-byte hashes without normalization, `pipeline_blocks` with physical
+> delete, request-scoped appendix, and latest-user split matching. Kept for
+> historical reference only.
+
 The Go proxy stores compression as one table: a unit-hash sequence maps to one
 summary. There is no scope, no block tree and no per-session numbering in the
 database; `bNN` is computed per downstream request.

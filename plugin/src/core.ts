@@ -283,12 +283,11 @@ export async function registerConversation(
   if (!response.ok) throw new GoProxyError(`register failed with HTTP ${response.status}`, response.status);
 }
 
-/** Optional host facts a plugin may stamp. The Go proxy only honors the
- *  context window when the stamped model matches the request body's model
- *  (a "provider/model" suffix match is accepted), so a plugin should stamp
- *  both or neither.
+/** Optional host facts a plugin may stamp. The Go proxy has no separate
+ *  context-window limit of its own; compression is triggered by upstream
+ *  context-overflow responses. These headers are advisory facts only.
  *
- *  Adapters that can read the host's model registry should do that; every
+ *  Adapters that can read the host's model registry may stamp them; every
  *  adapter can also fall back to these environment knobs:
  *    BILI_GO_MODEL, BILI_GO_CONTEXT_WINDOW, BILI_GO_MAX_OUTPUT */
 export type PluginHeaderExtras = Partial<
@@ -321,6 +320,52 @@ export function modelFromBody(body: unknown): string | undefined {
     return typeof model === "string" && model.length > 0 ? model : undefined;
   }
   return undefined;
+}
+
+const OUTPUT_TOKEN_LIMIT_FIELDS = ["max_completion_tokens", "max_tokens", "max_output_tokens"] as const;
+
+function hasClampedOutputLimit(body: string, ceiling: number): boolean {
+  for (const field of OUTPUT_TOKEN_LIMIT_FIELDS) {
+    const pattern = new RegExp(`"${field}"\\s*:\\s*([0-9]+)`, "g");
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(body)) !== null) {
+      if (Number(match[1]) < ceiling) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Restore a top-level output-token limit that a client-side context clamp
+ * reduced below the configured budget. Bili compresses the request later, so
+ * such a reduction makes the upstream answer stop after a handful of tokens
+ * even though the effective prompt fits comfortably.
+ *
+ * Returns undefined when the body is not a JSON object, has no output-limit
+ * field, already allows the configured budget, or cannot be parsed. Only
+ * top-level fields are changed.
+ */
+export function restoreClampedOutputLimit(body: string, configuredMax: number): string | undefined {
+  const ceiling = Math.floor(configuredMax);
+  if (!Number.isFinite(ceiling) || ceiling <= 1) return undefined;
+  if (!hasClampedOutputLimit(body, ceiling)) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const record = parsed as Record<string, unknown>;
+  let changed = false;
+  for (const field of OUTPUT_TOKEN_LIMIT_FIELDS) {
+    const value = record[field];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0 && value < ceiling) {
+      record[field] = ceiling;
+      changed = true;
+    }
+  }
+  return changed ? JSON.stringify(record) : undefined;
 }
 
 /** Headers a plugin stamps on every model request for one conversation. */

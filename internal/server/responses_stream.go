@@ -26,6 +26,7 @@ type responsesStreamRun struct {
 	lastResponse map[string]jsonkit.RawMessage
 	output       []jsonkit.RawMessage
 	isACP        func(string) bool
+	errBody      []byte
 
 	// suppressCreated drops response.created and response.in_progress from
 	// upstream rounds after the first, which already opened the response.
@@ -82,8 +83,16 @@ func responsesRawPayload(payload map[string]jsonkit.RawMessage) map[string]any {
 }
 
 func (run *responsesStreamRun) handle(event string, data []byte) {
+	if event == "error" || event == "response.error" || event == "response.failed" {
+		run.errBody = append([]byte(nil), data...)
+		return
+	}
 	var payload map[string]jsonkit.RawMessage
 	if err := jsonkit.Unmarshal(data, &payload); err != nil {
+		return
+	}
+	if rawErr, ok := upstreamErrorPayload(data); ok {
+		run.errBody = rawErr
 		return
 	}
 	switch event {

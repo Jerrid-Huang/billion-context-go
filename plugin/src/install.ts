@@ -10,7 +10,6 @@
 // TOML/YAML edits inside "# >>> bili-go >>>" managed blocks.
 
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -54,9 +53,9 @@ function distFile(...segments: string[]): string {
 function packageVersion(): string {
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(packageRoot(), "package.json"), "utf8")) as { version?: unknown };
-    return typeof parsed.version === "string" ? parsed.version : "0.1.1";
+    return typeof parsed.version === "string" ? parsed.version : "0.1.2";
   } catch {
-    return "0.1.1";
+    return "0.1.2";
   }
 }
 
@@ -99,10 +98,6 @@ function jsonText(data: unknown): string {
   return `${JSON.stringify(data, null, 2)}\n`;
 }
 
-function hashText(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
-
 function lastFile(file: string): string {
   return `${file}.bili-last`;
 }
@@ -111,7 +106,7 @@ function backupBeforeWrite(file: string): void {
   if (!fs.existsSync(file)) return;
   const current = fs.readFileSync(file, "utf8");
   const last = readText(lastFile(file));
-  if (last !== undefined && last.trim() === hashText(current)) return;
+  if (last !== undefined && last === current) return;
   const backup = `${file}.bili-bak`;
   if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
 }
@@ -120,7 +115,7 @@ function writeText(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   backupBeforeWrite(file);
   fs.writeFileSync(file, text);
-  fs.writeFileSync(lastFile(file), `${hashText(text)}\n`);
+  fs.writeFileSync(lastFile(file), text);
 }
 
 function writeTextNoBackup(file: string, text: string): void {

@@ -47,8 +47,14 @@ func (s *Server) setMode(mode string) error {
 		return fmt.Errorf("unknown mode %q (expected \"proxy\" or \"agent\")", mode)
 	}
 	s.retainedMu.Lock()
+	retained := s.retained
 	s.retained = nil
 	s.retainedMu.Unlock()
+	for _, entry := range retained {
+		if entry != nil && entry.pipeline != nil {
+			entry.pipeline.Cleanup()
+		}
+	}
 	if s.logf != nil {
 		s.logf("[mode] switched to %s (retention=%s)", s.modeName(), s.agentRetention())
 	}

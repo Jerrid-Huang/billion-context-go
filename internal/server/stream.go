@@ -156,6 +156,7 @@ type anthropicStreamRound struct {
 	aborted     bool
 	readErr     error
 	synthetic   string
+	errBody     []byte
 }
 
 // readAnthropicStreamRound forwards one upstream round's visible content to the
@@ -170,6 +171,10 @@ func (s *Server) readAnthropicStreamRound(w http.ResponseWriter, flusher http.Fl
 		raw, readErr := io.ReadAll(resp.Body)
 		if readErr != nil {
 			round.readErr = readErr
+			return round
+		}
+		if rawErr, ok := upstreamErrorPayload(raw); ok {
+			round.errBody = rawErr
 			return round
 		}
 		var message upstreamMessage
@@ -315,7 +320,7 @@ func (s *Server) readAnthropicStreamRound(w http.ResponseWriter, flusher http.Fl
 		case "ping":
 			sseWriteRaw(w, flusher, event, data)
 		case "error":
-			sseWriteRaw(w, flusher, event, data)
+			round.errBody = append([]byte(nil), data...)
 			round.aborted = true
 			round.blocks = blocks
 			return round

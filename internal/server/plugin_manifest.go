@@ -24,7 +24,7 @@ const (
 	// there is no fork endpoint in the Go store).
 	pluginProtocolVersion = 2
 	// pluginManifestVersion is what hosts compare before attaching. It reports
-	// the wire-compatible reference version (not this build's 0.1.1) so an
+	// the wire-compatible reference version (not this build's 0.1.2) so an
 	// explicit attach target is adopted instead of rotated out; the "go"
 	// commit makes parseSemVer fail, which fetchProxyVersion treats as
 	// "attach" (src/agent/shared.ts).
@@ -83,7 +83,7 @@ func (s *Server) servePluginManifest(w http.ResponseWriter, r *http.Request) {
 }
 
 // pluginManifestTools renders one wire's declarations, filtered to the tools
-// this instance actually executes and with the image tool appended last.
+// this instance actually executes.
 func (s *Server) pluginManifestTools(kind string) []any {
 	// Agent mode registers the tools natively in the host, so they carry the
 	// plain description: the host executes a direct call, nothing is intercepted

@@ -2,9 +2,7 @@
 package server
 
 import (
-	"billioncontext/internal/jsonkit"
 	"context"
-	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -15,17 +13,17 @@ import (
 	"time"
 
 	"billioncontext/internal/acp"
-	"billioncontext/internal/flatledger"
-	"billioncontext/internal/imgtokens"
+	"billioncontext/internal/jsonkit"
 	"billioncontext/internal/marker"
+	"billioncontext/internal/pipeline/emergency"
+	"billioncontext/internal/pipeline/ledger"
+	"billioncontext/internal/pipeline/rematch"
+	pipelinestore "billioncontext/internal/pipeline/store"
 	"billioncontext/internal/storage"
-	"billioncontext/internal/tokenize"
-	"billioncontext/internal/wire/anthropic"
 )
 
 const (
 	messagesPath     = "/v1/messages"
-	maxRequestBody   = 100 << 20
 	defaultMaxRounds = 10
 )
 
@@ -41,22 +39,16 @@ type Options struct {
 	Logf              func(format string, args ...any)
 	Logs              *LogBuffer
 	MaxRounds         int
-	ImageBilling      string
-	ImageTokenCap     int
 	MessageTimestamps *bool
-	// AsyncEmergencyCompression answers an upstream context-overflow (or 429)
-	// immediately and compacts the transcript in the background. Nil means on;
-	// the test helper turns it off so synchronous overflow tests stay valid.
+	// AsyncEmergencyCompression answers an upstream context-overflow immediately
+	// and compacts the transcript in the background. Nil means on.
 	AsyncEmergencyCompression *bool
 	Stats                     storage.Stats
 	StatsStore                StatsStore
-	// FlatBlocks seeds the unit-hash ledger and FlatStore persists it.
-	FlatBlocks []flatledger.Block
-	FlatStore  UnitBlockStore
-	// ContextUsage appends a trailing "[Context usage: ...]" message with the
-	// live estimate and the recommended cap. Nil means on; tests that assert
-	// exact message counts turn it off.
-	ContextUsage *bool
+	// PipelineBlocks seeds the new raw-hash block table; PipelineStore persists
+	// compress/delete through pipeline_blocks.
+	PipelineBlocks []ledger.Block
+	PipelineStore  pipelinestore.DB
 	// AgentMode hands the ACP tool loop to the host: plugin requests forward
 	// compress/decompress/delete/search_context to the harness, which executes
 	// them through /__bili/plugin/tool. Proxy mode (default) intercepts them.
@@ -64,9 +56,6 @@ type Options struct {
 	// AgentRetention is how long a finished request's view stays addressable by
 	// that endpoint. Zero keeps agentRetentionDefault.
 	AgentRetention time.Duration
-	// ContextTarget is the token count the nudge asks the model to stay under.
-	// Zero keeps contextUsageTargetTokens.
-	ContextTarget int
 	// SettingsPath is the per-user settings file the console writes; empty
 	// disables persistence (changes still apply to this process).
 	SettingsPath string
@@ -75,49 +64,40 @@ type Options struct {
 // Server is the shared compression pipeline. Wire packages only extract
 // messages from a request and render the compressed result back.
 type Server struct {
-	client                   *http.Client
-	logf                     func(format string, args ...any)
-	logs                     *LogBuffer
-	maxRounds                int
-	staticSystem             string
-	biliSystemTokens         int
-	biliSystemBoundaryTokens int
-	biliToolsTokens          map[string]int
-	acpNames                 map[string]struct{}
-	imageBilling             string
-	imageTokenCap            int
-	upstreamHealth           *upstreamHealth
-	flatStore                *flatStore
-	contextUsage             bool
-	stats                    *statsCounters
-	statsStore               StatsStore
-	statsDirty               chan struct{}
-	statsStop                chan struct{}
-	statsDone                chan struct{}
-	statsCloseOnce           sync.Once
-	asyncEmergency           bool
-	emergency                *emergencyManager
-	dumpScope                string
-	dumpPath                 string
-	dumpMu                   sync.Mutex
-	dumped                   bool
+	client                *http.Client
+	logf                  func(format string, args ...any)
+	logs                  *LogBuffer
+	maxRounds             int
+	staticSystem          string
+	acpNames              map[string]struct{}
+	upstreamHealth        *upstreamHealth
+	pipelineStore         *pipelinestore.Store
+	pipelineRematch       *rematch.Manager
+	pipelineEmergency     *emergency.Markers
+	pipelineEmergencyJobs *pipelineEmergencyManager
+	asyncEmergency        bool
+	stats                 *statsCounters
+	statsStore            StatsStore
+	statsDirty            chan struct{}
+	statsStop             chan struct{}
+	statsDone             chan struct{}
+	statsCloseOnce        sync.Once
+	dumpScope             string
+	dumpPath              string
+	dumpMu                sync.Mutex
+	dumped                bool
 	// agentMode and agentRetention back the agent-mode ACP endpoint; retained
 	// holds at most one finished request view per conversation scope. The mode is
 	// atomic because /__bili/mode switches it while lanes are serving.
 	agentMode atomic.Bool
-	// agentRetentionNS and contextTarget are atomic because /__bili/settings
-	// rewrites them while lanes are serving.
+	// agentRetentionNS is atomic because /__bili/settings rewrites it while
+	// lanes are serving.
 	agentRetentionNS atomic.Int64
-	contextTarget    atomic.Int64
 	// inflight lists the model requests currently inside the pipeline so the
 	// console can show them next to the emergency jobs.
 	inflightMu sync.Mutex
 	inflight   map[int64]inflightEntry
 	inflightID atomic.Int64
-	// unitTrail remembers each conversation's unit hashes so a request can log
-	// the first unit the next request no longer matches.
-	unitMu    sync.Mutex
-	unitTrail map[string]*unitTrail
 	// acpMu guards the per-conversation ACP locks: an ACP call processing a
 	// context is a write lock for it, and acpBusy feeds the console.
 	acpMu        sync.Mutex
@@ -143,14 +123,6 @@ func New(opts Options) (*Server, error) {
 	if maxRounds <= 0 {
 		maxRounds = defaultMaxRounds
 	}
-	billing := strings.TrimSpace(opts.ImageBilling)
-	if billing == "" {
-		billing = imgtokens.BillingAuto
-	}
-	imageTokenCap := opts.ImageTokenCap
-	if imageTokenCap < 0 {
-		imageTokenCap = 0
-	}
 
 	names := make(map[string]struct{}, len(acp.Names))
 	for _, name := range acp.Names {
@@ -161,74 +133,31 @@ func New(opts Options) (*Server, error) {
 		timestamps = *opts.MessageTimestamps
 	}
 	static := marker.DecoratePrompt(acp.PromptFor(timestamps))
-	biliToolsTokens := make(map[string]int, 8)
-	for protocol, declarations := range map[string]func(string) []any{
-		"anthropic": acp.AnthropicFor,
-		"openai":    acp.OpenAIFor,
-		"responses": acp.ResponsesFor,
-		"google":    acp.GoogleFor,
-	} {
-		for _, mode := range []string{"", "exempt"} {
-			var b strings.Builder
-			if protocol == "google" {
-				encoded, err := jsonkit.Marshal(map[string]any{"functionDeclarations": declarations(mode)})
-				if err == nil {
-					b.Write(encoded)
-				}
-			} else {
-				for _, declaration := range declarations(mode) {
-					encoded, err := jsonkit.Marshal(declaration)
-					if err != nil {
-						continue
-					}
-					b.Write(encoded)
-				}
-			}
-			biliToolsTokens[protocol+":"+mode] = tokenize.CachedCountTokens(b.String())
-		}
-	}
 	agentRetention := opts.AgentRetention
 	if agentRetention <= 0 {
 		agentRetention = agentRetentionDefault
 	}
-	target := opts.ContextTarget
-	if target <= 0 {
-		target = contextUsageTargetTokens
-	}
 	server := &Server{
-		settingsPath:             opts.SettingsPath,
-		client:                   client,
-		logf:                     logf,
-		logs:                     opts.Logs,
-		maxRounds:                maxRounds,
-		staticSystem:             static,
-		biliSystemTokens:         tokenize.CachedCountTokens(static + SystemBoundaryNote),
-		biliSystemBoundaryTokens: tokenize.CachedCountTokens(static + "\n\n" + marker.GenerationBoundaryNote + SystemBoundaryNote),
-		biliToolsTokens:          biliToolsTokens,
-		acpNames:                 names,
-		imageBilling:             billing,
-		imageTokenCap:            imageTokenCap,
-		upstreamHealth:           newUpstreamHealth(logf),
-		asyncEmergency:           opts.AsyncEmergencyCompression == nil || *opts.AsyncEmergencyCompression,
-		dumpScope:                strings.TrimSpace(os.Getenv("BILI_DUMP_SCOPE")),
-		dumpPath:                 strings.TrimSpace(os.Getenv("BILI_DUMP_FILE")),
-		stats:                    newStatsCounters(opts.Stats),
-		statsStore:               opts.StatsStore,
+		settingsPath:   opts.SettingsPath,
+		client:         client,
+		logf:           logf,
+		logs:           opts.Logs,
+		maxRounds:      maxRounds,
+		staticSystem:   static,
+		acpNames:       names,
+		upstreamHealth: newUpstreamHealth(logf),
+		dumpScope:      strings.TrimSpace(os.Getenv("BILI_DUMP_SCOPE")),
+		dumpPath:       strings.TrimSpace(os.Getenv("BILI_DUMP_FILE")),
+		stats:          newStatsCounters(opts.Stats),
+		statsStore:     opts.StatsStore,
 	}
 	server.agentMode.Store(opts.AgentMode)
 	server.agentRetentionNS.Store(int64(agentRetention))
-	server.contextTarget.Store(int64(target))
-	server.flatStore = newFlatStore(opts.FlatStore, logf)
-	server.flatStore.load(opts.FlatBlocks)
-	total, alive := server.flatStore.count()
-	logf("[flat] loaded blocks=%d alive=%d", total, alive)
-	server.contextUsage = true
-	if opts.ContextUsage != nil {
-		server.contextUsage = *opts.ContextUsage
-	}
-	if server.asyncEmergency {
-		server.emergency = newEmergencyManager()
-	}
+	server.pipelineStore = pipelinestore.New(opts.PipelineStore, opts.PipelineBlocks)
+	server.pipelineRematch = rematch.New()
+	server.pipelineEmergency = emergency.New()
+	server.pipelineEmergencyJobs = newPipelineEmergencyManager()
+	server.asyncEmergency = opts.AsyncEmergencyCompression == nil || *opts.AsyncEmergencyCompression
 	if server.statsStore != nil {
 		server.statsDirty = make(chan struct{}, 1)
 		server.statsStop = make(chan struct{})
@@ -263,7 +192,10 @@ func (s *Server) markStatsDirty() {
 }
 
 // runStatsSaver persists the counters roughly five seconds after the last
-// change, and once more on shutdown.
+// change, and on shutdown drains dirty state while retrying SaveStats with
+// bounded backoff until a save succeeds. Each failed attempt is logged; the
+// retry budget is intentionally unbounded (only the per-attempt context and
+// backoff are bounded) so pending stats are never silently dropped.
 func (s *Server) runStatsSaver() {
 	defer close(s.statsDone)
 	timer := time.NewTimer(time.Hour)
@@ -285,71 +217,76 @@ func (s *Server) runStatsSaver() {
 			timer.Reset(5 * time.Second)
 		case <-timer.C:
 			if pending {
-				s.saveStats()
-				pending = false
+				if s.saveStats() {
+					pending = false
+				} else {
+					timer.Reset(5 * time.Second)
+				}
 			}
 		case <-s.statsStop:
-			if pending {
-				s.saveStats()
+			select {
+			case <-s.statsDirty:
+				pending = true
+			default:
+			}
+			wait := 50 * time.Millisecond
+			attempts := 0
+			for pending {
+				attempts++
+				if s.saveStats() {
+					pending = false
+					attempts = 0
+					// A dirty signal may have arrived while the snapshot was
+					// being persisted; drain it before exiting shutdown.
+					select {
+					case <-s.statsDirty:
+						pending = true
+					default:
+					}
+					continue
+				}
+				if attempts >= 5 {
+					s.logf("[server] giving up persisting stats after %d attempts", attempts)
+					return
+				}
+				time.Sleep(wait)
+				if wait < time.Second {
+					wait *= 2
+					if wait > time.Second {
+						wait = time.Second
+					}
+				}
 			}
 			return
 		}
 	}
 }
 
-func (s *Server) saveStats() {
+func (s *Server) saveStats() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := s.statsStore.SaveStats(ctx, s.stats.snapshot()); err != nil {
 		s.logf("[server] persist stats: %v", err)
+		return false
 	}
+	return true
 }
 
-// readClientBody sizes the body buffer from Content-Length so multi-megabyte
-// transcripts are copied once instead of growing through bytes.Buffer.
+// clientBodyPreallocLimit bounds only the preallocation hint from Content-Length,
+// not the accepted request size. The returned body is a fresh GC-owned buffer:
+// ContentPart.Raw slices alias it, so no part-level copying or pooling is needed
+// and any retained view keeps the backing bytes alive.
+const clientBodyPreallocLimit = 16 << 20
+
 func readClientBody(r *http.Request) ([]byte, error) {
-	if n := r.ContentLength; n > 0 && n <= maxRequestBody {
-		body := acquireClientBody(int(n))
+	if n := r.ContentLength; n > 0 && n <= clientBodyPreallocLimit {
+		body := make([]byte, int(n))
 		if _, err := io.ReadFull(r.Body, body); err != nil {
-			releaseClientBody(body)
 			return nil, err
 		}
 		return body, nil
 	}
 	return io.ReadAll(r.Body)
-}
-
-func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
-	body, err := readClientBody(r)
-	if err != nil {
-		var maxBytes *http.MaxBytesError
-		if errors.As(err, &maxBytes) {
-			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds 100 MiB")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
-		return
-	}
-	markRead(r, len(body))
-	defer releaseClientBody(body)
-
-	req, rawBody, err := anthropic.DecodeRequest(body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
-		return
-	}
-	markParsed(r)
-
-	system := anthropic.ExtractSystem(req)
-	flat := anthropic.AnthropicToCore(req)
-	restoreOutputBudget(r, req.Model, rawBody)
-	markCore(r)
-
-	turn := s.prepareTurnTimed(requestTimingOf(r), scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
-	markPrepared(r)
-	turn.PluginMode = s.pluginModeFromRequest(r)
-	turn.BiliFixedTokens = s.biliFixedTokens(flat.Msgs, "anthropic", noteModeFromRawTools(req.Tools), turn.PluginMode)
-	s.serveTurn(w, r, req, rawBody, system, flat.CacheControls, turn)
 }
 
 func writeError(w http.ResponseWriter, status int, kind, message string) {

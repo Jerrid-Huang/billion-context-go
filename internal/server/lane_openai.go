@@ -6,23 +6,17 @@ import (
 	"net/http"
 
 	"billioncontext/internal/jsonkit"
-	"billioncontext/internal/wire/openai"
 )
 
-// openAILane owns the OpenAI chat-completions wire: it renders the messages with
-// their tool-exchange tail, encodes and posts the body, decodes one completion
-// and relays it. The round loop, the ACP interception and the overflow fold are
-// shared.
+// openAILane owns the OpenAI chat-completions wire response path for the
+// pipeline session: it encodes and posts the rendered body, decodes one
+// completion and relays it. The round loop, the ACP interception and the
+// failure accounting are shared.
 type openAILane struct {
-	s        *Server
-	req      *openai.OpenAIRequestBody
-	rawBody  map[string]jsonkit.RawMessage
-	system   string
-	tools    []jsonkit.RawMessage
-	messages []openai.OpenAIMessage
-	headLen  int
-	streams  bool
-	last     openAIUpstreamResponse
+	s       *Server
+	model   string
+	streams bool
+	last    openAIUpstreamResponse
 	// streaming state
 	header        openAIStreamHeader
 	nextToolIndex int
@@ -41,7 +35,7 @@ func (l *openAILane) Stream(w http.ResponseWriter, r *http.Request, turn *prepar
 
 // StreamBody encodes the current view as a streaming completion request.
 func (l *openAILane) StreamBody(turn *preparedTurn) ([]byte, error) {
-	return openai.EncodeRequestBody(l.rawBody, l.messages, l.tools, true)
+	return l.s.pipelinePrepareBody(turn)
 }
 
 // Open posts the streaming body upstream.
@@ -68,14 +62,24 @@ func (l *openAILane) Round(w http.ResponseWriter, flusher http.Flusher, resp *ht
 	}
 	l.lastFinish = res.finish
 	l.compat = res.compat
+	if len(res.errBody) > 0 {
+		return streamRound{ErrBody: res.errBody, Err: "upstream stream error"}
+	}
 	if res.compat {
 		return streamRound{Done: true}
 	}
 	if res.readErr != nil {
 		l.s.logf("[stream] read: %v", res.readErr)
+		if streamClientDisconnected(resp, res.readErr) {
+			return streamRound{Stop: true}
+		}
+		return streamRound{Err: "failed to read upstream stream"}
 	}
 	if !res.seen {
-		return streamRound{Stop: true}
+		if streamClientDisconnected(resp, nil) {
+			return streamRound{Stop: true}
+		}
+		return streamRound{Err: "upstream stream ended before any content"}
 	}
 	if l.header.id == "" {
 		l.header.id = fmt.Sprintf("chatcmpl-%d", l.header.created)
@@ -98,7 +102,6 @@ func (l *openAILane) Finish(w http.ResponseWriter, flusher http.Flusher, turn *p
 	if !l.compat {
 		l.s.writeOpenAIStreamFinish(w, flusher, l.header, l.lastFinish, l.lastUsage)
 	}
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
 	}
@@ -109,7 +112,6 @@ func (l *openAILane) FinishLimit(w http.ResponseWriter, flusher http.Flusher, tu
 	limitText := fmt.Sprintf("The compression tool loop reached its %d-round limit; returning control to the client.", l.s.maxRounds)
 	openAIStreamSend(w, flusher, openAIChunk(l.header, map[string]any{"content": limitText}, nil))
 	l.s.writeOpenAIStreamFinish(w, flusher, l.header, "stop", l.lastUsage)
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
 	}
@@ -126,12 +128,11 @@ func (l *openAILane) Fail(w http.ResponseWriter, flusher http.Flusher, message s
 }
 
 func (l *openAILane) Render(turn *preparedTurn) (*preparedTurn, error) {
-	l.messages, l.headLen, turn = l.s.rerenderOpenAIWithTail(turn, l.system, l.messages, l.headLen)
-	return turn, nil
+	return l.s.pipelineRematchRender(turn)
 }
 
 func (l *openAILane) Body(turn *preparedTurn) ([]byte, error) {
-	return openai.EncodeRequestBody(l.rawBody, l.messages, l.tools, false)
+	return l.s.pipelinePrepareBody(turn)
 }
 
 func (l *openAILane) Release(body []byte) {}
@@ -158,55 +159,9 @@ func (l *openAILane) Strip(body []byte, match func(string) bool) []byte {
 
 func (l *openAILane) Limit(turn *preparedTurn) ([]byte, error) {
 	text := fmt.Sprintf("The compression loop reached its %d-round limit before the model stopped requesting ACP tools. No further tool calls were executed; the conversation state has been saved. Continue with your current task.", l.s.maxRounds)
-	return openAILoopLimitBody(l.last, l.req.Model, text)
+	return openAILoopLimitBody(l.last, l.model, text)
 }
 
 func (l *openAILane) Relay(w http.ResponseWriter, status int, header http.Header, body []byte) {
 	relayBytes(w, status, header, body)
-}
-
-func (l *openAILane) Emergency(w http.ResponseWriter, r *http.Request, turn *preparedTurn, failedChars, status int) {
-	l.s.triggerOpenAIEmergency(w, r, turn, l.rawBody, l.system, failedChars, status)
-}
-
-func (l *openAILane) Fold(r *http.Request, turn *preparedTurn, failedChars int) (int, error) {
-	return l.s.foldOpenAI(r, turn, l.rawBody, l.system, failedChars)
-}
-
-// Replay appends a tool round to the degraded (non-flat) view, exactly as the
-// old lane loop did: the assistant echo, one tool/function message per call,
-// then a fresh head keeps the tail.
-func (l *openAILane) Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn, bool, error) {
-	message := l.last.Choices[0].Message
-	results := make([]string, 0, len(calls))
-	for _, call := range calls {
-		text, _ := l.s.executeTurnTool(call, turn)
-		results = append(results, text)
-	}
-	l.messages = append(l.messages, openAIAssistantEcho(message))
-	if len(message.ToolCalls) > 0 {
-		for i, call := range message.ToolCalls {
-			text := ""
-			if i < len(results) {
-				text = results[i]
-			}
-			l.messages = append(l.messages, openai.OpenAIMessage{
-				Role:       "tool",
-				ToolCallID: call.ID,
-				Content:    openAIStringContent(text),
-			})
-		}
-	} else if message.FunctionCall != nil {
-		text := ""
-		if len(results) > 0 {
-			text = results[0]
-		}
-		l.messages = append(l.messages, openai.OpenAIMessage{
-			Role:    "function",
-			Name:    message.FunctionCall.Name,
-			Content: openAIStringContent(text),
-		})
-	}
-	l.messages, l.headLen, turn = l.s.rerenderOpenAIWithTail(turn, l.system, l.messages, l.headLen)
-	return turn, true, nil
 }

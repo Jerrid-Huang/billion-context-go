@@ -3,13 +3,12 @@ package server
 import (
 	"billioncontext/internal/jsonkit"
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
 	"strings"
-
-	"billioncontext/internal/wire/openai"
 )
 
 // openAIStreamCall accumulates one streamed tool_call across delta chunks.
@@ -101,6 +100,7 @@ type openAIStreamRound struct {
 	seen       bool
 	compat     bool
 	readErr    error
+	errBody    []byte
 }
 
 // serveOpenAIStream relays a native chat.completion.chunk stream. Visible text
@@ -119,11 +119,13 @@ func (s *Server) readOpenAIStreamRound(w http.ResponseWriter, flusher http.Flush
 			round.readErr = readErr
 			return round
 		}
+		if len(bytes.TrimSpace(buffered)) == 0 {
+			round.readErr = io.ErrUnexpectedEOF
+			return round
+		}
 		var parsed openAIUpstreamResponse
 		if err := jsonkit.Unmarshal(buffered, &parsed); err != nil || len(parsed.Choices) == 0 {
-			openAIStreamSendRaw(w, flusher, buffered)
-			round.seen = true
-			round.compat = true
+			round.errBody = append([]byte(nil), buffered...)
 			return round
 		}
 		if !header.known {
@@ -191,6 +193,10 @@ func (s *Server) readOpenAIStreamRound(w http.ResponseWriter, flusher http.Flush
 			round.seen = true
 			continue
 		}
+		if rawErr, ok := upstreamErrorPayload(data); ok {
+			round.errBody = rawErr
+			return round
+		}
 		if !header.known {
 			_ = jsonkit.Unmarshal(chunk["id"], &header.id)
 			_ = jsonkit.Unmarshal(chunk["model"], &header.model)
@@ -212,8 +218,8 @@ func (s *Server) readOpenAIStreamRound(w http.ResponseWriter, flusher http.Flush
 		}
 		var delta map[string]jsonkit.RawMessage
 		_ = jsonkit.Unmarshal(choice["delta"], &delta)
+		text := ""
 		if content, ok := delta["content"]; ok {
-			var text string
 			if jsonkit.Unmarshal(content, &text) == nil {
 				state.text.WriteString(text)
 			}
@@ -224,6 +230,15 @@ func (s *Server) readOpenAIStreamRound(w http.ResponseWriter, flusher http.Flush
 			// The chunk that ends the round is held back: the client must only
 			// see one finish reason, on the round that ends the completion.
 			if reason, ok := choice["finish_reason"]; ok && len(reason) > 0 && string(reason) != "null" {
+				if text != "" {
+					// Content often shares the final chunk with finish_reason.
+					// Relay the content now; the finish frame is emitted later.
+					choice["finish_reason"] = jsonkit.RawMessage("null")
+					choices[0] = choice
+					chunk["choices"] = mustJSON(choices)
+					delete(chunk, "usage")
+					forwardOpenAIChunk(w, flusher, chunk, *header, first)
+				}
 				continue
 			}
 			forwardOpenAIChunk(w, flusher, chunk, *header, first)
@@ -414,15 +429,4 @@ func openAIAcpCallsFromStream(state *openAIStreamState) []acpCall {
 		calls = append(calls, acpCall{ID: call.id, Name: call.name, Input: jsonkit.RawMessage(arguments)})
 	}
 	return calls
-}
-
-func openAIUpstreamAssistantEcho(calls []openAIUpstreamToolCall, text string) openai.OpenAIMessage {
-	converted := make([]openai.OpenAIToolCall, 0, len(calls))
-	for _, call := range calls {
-		converted = append(converted, openai.OpenAIToolCall{
-			ID: call.ID, Type: call.Type,
-			Function: openai.OpenAIToolCallFunction{Name: call.Function.Name, Arguments: call.Function.Arguments},
-		})
-	}
-	return openai.OpenAIMessage{Role: "assistant", ToolCalls: converted, Content: openAIStringContent(text)}
 }

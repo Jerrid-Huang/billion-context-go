@@ -2,18 +2,13 @@ package server
 
 import (
 	"billioncontext/internal/jsonkit"
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"os"
 	"strings"
-	"time"
-
-	"billioncontext/internal/wire/anthropic"
 )
 
 type upstreamMessage struct {
@@ -41,41 +36,6 @@ type acpCall struct {
 	ID    string
 	Name  string
 	Input jsonkit.RawMessage
-}
-
-type toolResult struct {
-	id      string
-	text    string
-	isError bool
-}
-
-type usageInfo struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-}
-
-func remapCacheControls(turn *preparedTurn, cacheControls map[string]jsonkit.RawMessage) map[string]jsonkit.RawMessage {
-	if turn == nil || len(cacheControls) == 0 {
-		return cacheControls
-	}
-	out := make(map[string]jsonkit.RawMessage, len(cacheControls)+len(turn.Messages))
-	for id, mark := range cacheControls {
-		out[id] = mark
-	}
-	for _, message := range turn.Messages {
-		hash := strings.LastIndexByte(message.ID, '#')
-		if hash < 0 {
-			continue
-		}
-		index, ok := indexFromInstanceID(message.ID[hash+1:])
-		if !ok || index >= len(turn.Source) {
-			continue
-		}
-		if mark, ok := cacheControls[turn.Source[index].ID]; ok {
-			out[message.ID] = mark
-		}
-	}
-	return out
 }
 
 func findACPCalls(content []jsonkit.RawMessage, isACP func(string) bool) []acpCall {
@@ -113,65 +73,6 @@ func limitResponse(message upstreamMessage, rounds int) upstreamMessage {
 		StopSequence: message.StopSequence,
 		Usage:        message.Usage,
 	}
-}
-
-func buildOutboundBody(raw map[string]jsonkit.RawMessage, system jsonkit.RawMessage, tools []jsonkit.RawMessage, messages []anthropic.AnthropicWireMessage) ([]byte, error) {
-	return anthropic.EncodeRequestBody(raw, system, tools, messages, false)
-}
-
-func buildOutboundBodyStream(raw map[string]jsonkit.RawMessage, system jsonkit.RawMessage, tools []jsonkit.RawMessage, messages []anthropic.AnthropicWireMessage) ([]byte, error) {
-	return anthropic.EncodeRequestBody(raw, system, tools, messages, true)
-}
-
-func assistantWireMessage(message upstreamMessage) anthropic.AnthropicWireMessage {
-	blocks := make([]jsonkit.RawMessage, 0, len(message.Content))
-	for _, raw := range message.Content {
-		var block contentBlock
-		if err := jsonkit.Unmarshal(raw, &block); err != nil {
-			continue
-		}
-		blocks = append(blocks, raw)
-	}
-	return rawWireMessage("assistant", blocks)
-}
-
-func userTextWireMessage(text string) anthropic.AnthropicWireMessage {
-	raw, err := jsonkit.Marshal(map[string]any{
-		"role":    "user",
-		"content": []any{map[string]string{"type": "text", "text": text}},
-	})
-	if err != nil {
-		return anthropic.AnthropicWireMessage{Role: "user"}
-	}
-	var message anthropic.AnthropicWireMessage
-	if err := jsonkit.Unmarshal(raw, &message); err != nil {
-		return anthropic.AnthropicWireMessage{Role: "user"}
-	}
-	return message
-}
-
-func rawWireMessage(role string, blocks []jsonkit.RawMessage) anthropic.AnthropicWireMessage {
-	content, err := jsonkit.Marshal(blocks)
-	if err != nil {
-		return anthropic.AnthropicWireMessage{Role: role}
-	}
-	payload := append([]byte(`{"role":`), []byte(strconvQuote(role))...)
-	payload = append(payload, []byte(`,"content":`)...)
-	payload = append(payload, content...)
-	payload = append(payload, '}')
-	var message anthropic.AnthropicWireMessage
-	if err := jsonkit.Unmarshal(payload, &message); err != nil {
-		return anthropic.AnthropicWireMessage{Role: role}
-	}
-	return message
-}
-
-func strconvQuote(value string) string {
-	encoded, err := jsonkit.Marshal(value)
-	if err != nil {
-		return `""`
-	}
-	return string(encoded)
 }
 
 func hasNonACPToolUse(content []jsonkit.RawMessage, isACP func(string) bool) bool {
@@ -221,8 +122,8 @@ func (s *Server) postUpstreamPathQuery(r *http.Request, body []byte, path, rawQu
 			return nil, err
 		}
 	}
-	clock := &uploadClock{reader: bytes.NewReader(body)}
-	upstreamReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target.String(), clock)
+	reader, outbound := beginOutbound(r, body)
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target.String(), reader)
 	if err != nil {
 		return nil, err
 	}
@@ -232,21 +133,9 @@ func (s *Server) postUpstreamPathQuery(r *http.Request, body []byte, path, rawQu
 		upstreamReq.Header.Set("Content-Type", "application/json")
 	}
 	s.dumpUpstream(r, upstreamReq, body)
-	handoff := time.Now()
+	outbound.BeforeSend()
 	resp, err := s.client.Do(upstreamReq)
-	if timing := requestTimingOf(r); timing != nil {
-		first := timing.round == 0
-		timing.round++
-		if first {
-			timing.handoff = handoff.Sub(timing.start)
-			timing.upload = time.Since(handoff)
-			if finished := clock.finishedAt(); !finished.IsZero() {
-				timing.upload = finished.Sub(handoff)
-			}
-			timing.headers = time.Since(timing.start)
-			timing.bodyBytes = len(body)
-		}
-	}
+	outbound.AfterSend(len(body))
 	if s.upstreamHealth != nil {
 		if err != nil {
 			s.upstreamHealth.recordFailure(target.Host, err, err.Error())
@@ -288,14 +177,6 @@ func (s *Server) dumpUpstream(r *http.Request, outbound *http.Request, body []by
 	s.logf("[dump] wrote %s (%d body bytes)", s.dumpPath, len(body))
 }
 
-func (s *Server) upstreamURL(r *http.Request) (*url.URL, error) {
-	return s.upstreamURLForPath(r, wirePath(r, messagesPath))
-}
-
-func (s *Server) upstreamURLForPath(r *http.Request, path string) (*url.URL, error) {
-	return s.upstreamURLForPathQuery(r, path, r.URL.RawQuery)
-}
-
 // upstreamURLForPathQuery needs the origin the client named in its /bili/
 // envelope. There is no configured fallback: a request without an embedded
 // origin is a bug in the caller, not a route to some default provider.
@@ -309,40 +190,6 @@ func (s *Server) upstreamURLForPathQuery(r *http.Request, path, rawQuery string)
 	target.RawQuery = rawQuery
 	target.Fragment = ""
 	return &target, nil
-}
-
-func (s *Server) forwardOriginal(w http.ResponseWriter, r *http.Request, body []byte) {
-	s.forwardOriginalPath(w, r, body, wirePath(r, messagesPath))
-}
-
-// forwardOriginalPath is forwardOriginal for a specific upstream wire path.
-func (s *Server) forwardOriginalPath(w http.ResponseWriter, r *http.Request, body []byte, path string) {
-	resp, err := s.postUpstreamPath(r, body, path)
-	if err != nil {
-		s.logf("[server] forward original request: %v", err)
-		s.writeUpstreamFailure(w, err)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-	copyResponseHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	flusher, _ := w.(http.Flusher)
-	buf := make([]byte, 32*1024)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			_, _ = w.Write(buf[:n])
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if readErr == io.EOF {
-			return
-		}
-		if readErr != nil {
-			return
-		}
-	}
 }
 
 func relayBytes(w http.ResponseWriter, status int, header http.Header, body []byte) {
@@ -405,138 +252,4 @@ func hopHeaderSet(header http.Header) map[string]bool {
 		}
 	}
 	return set
-}
-
-func writeSSE(w http.ResponseWriter, message upstreamMessage) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Del("Content-Length")
-	flusher, _ := w.(http.Flusher)
-	w.WriteHeader(http.StatusOK)
-	send := func(event string, payload any) {
-		data, err := jsonkit.MarshalNoEscapeHTML(payload)
-		if err != nil {
-			return
-		}
-		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-
-	usage := parseUsage(message.Usage)
-	send("message_start", map[string]any{
-		"type": "message_start",
-		"message": map[string]any{
-			"id":            message.ID,
-			"type":          "message",
-			"role":          "assistant",
-			"model":         message.Model,
-			"content":       []any{},
-			"stop_reason":   nil,
-			"stop_sequence": nil,
-			"usage": map[string]any{
-				"input_tokens":  usage.InputTokens,
-				"output_tokens": 0,
-			},
-		},
-	})
-
-	for index, raw := range message.Content {
-		var block contentBlock
-		if err := jsonkit.Unmarshal(raw, &block); err != nil {
-			continue
-		}
-		switch block.Type {
-		case "text":
-			send("content_block_start", map[string]any{
-				"type":          "content_block_start",
-				"index":         index,
-				"content_block": map[string]any{"type": "text", "text": ""},
-			})
-			if block.Text != "" {
-				send("content_block_delta", map[string]any{
-					"type":  "content_block_delta",
-					"index": index,
-					"delta": map[string]any{"type": "text_delta", "text": block.Text},
-				})
-			}
-		case "thinking":
-			send("content_block_start", map[string]any{
-				"type":          "content_block_start",
-				"index":         index,
-				"content_block": map[string]any{"type": "thinking", "thinking": ""},
-			})
-			if block.Thinking != "" {
-				send("content_block_delta", map[string]any{
-					"type":  "content_block_delta",
-					"index": index,
-					"delta": map[string]any{"type": "thinking_delta", "thinking": block.Thinking},
-				})
-			}
-			if block.Signature != "" {
-				send("content_block_delta", map[string]any{
-					"type":  "content_block_delta",
-					"index": index,
-					"delta": map[string]any{"type": "signature_delta", "signature": block.Signature},
-				})
-			}
-		case "tool_use":
-			send("content_block_start", map[string]any{
-				"type":  "content_block_start",
-				"index": index,
-				"content_block": map[string]any{
-					"type":  "tool_use",
-					"id":    block.ID,
-					"name":  block.Name,
-					"input": map[string]any{},
-				},
-			})
-			input := "{}"
-			if len(block.Input) > 0 {
-				input = string(block.Input)
-			}
-			send("content_block_delta", map[string]any{
-				"type":  "content_block_delta",
-				"index": index,
-				"delta": map[string]any{"type": "input_json_delta", "partial_json": input},
-			})
-		default:
-			send("content_block_start", map[string]any{
-				"type":          "content_block_start",
-				"index":         index,
-				"content_block": jsonkit.RawMessage(raw),
-			})
-		}
-		send("content_block_stop", map[string]any{
-			"type":  "content_block_stop",
-			"index": index,
-		})
-	}
-
-	stopReason := message.StopReason
-	if stopReason == "" {
-		stopReason = "end_turn"
-	}
-	var stopSequence any
-	if len(message.StopSequence) > 0 {
-		_ = jsonkit.Unmarshal(message.StopSequence, &stopSequence)
-	}
-	send("message_delta", map[string]any{
-		"type": "message_delta",
-		"delta": map[string]any{
-			"stop_reason":   stopReason,
-			"stop_sequence": stopSequence,
-		},
-		"usage": map[string]any{"output_tokens": usage.OutputTokens},
-	})
-	send("message_stop", map[string]any{"type": "message_stop"})
-}
-
-func parseUsage(raw jsonkit.RawMessage) usageInfo {
-	var usage usageInfo
-	if len(raw) > 0 {
-		_ = jsonkit.Unmarshal(raw, &usage)
-	}
-	return usage
 }

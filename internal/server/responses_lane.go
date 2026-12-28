@@ -3,13 +3,10 @@ package server
 import (
 	"billioncontext/internal/jsonkit"
 	"bytes"
-	"errors"
 	"fmt"
 	"net/http"
-	"time"
 
 	"billioncontext/internal/acp"
-	"billioncontext/internal/wire/responses"
 )
 
 const responsesUpstreamPath = "/v1/responses"
@@ -39,67 +36,6 @@ type responsesEnvelopeItem struct {
 type responsesContentPart struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
-}
-
-// ServeResponses implements the OpenAI Responses API compression lane.
-func (s *Server) ServeResponses(w http.ResponseWriter, r *http.Request) {
-	body, err := readClientBody(r)
-	if err != nil {
-		var maxBytes *http.MaxBytesError
-		if errors.As(err, &maxBytes) {
-			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds 100 MiB")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
-		return
-	}
-
-	markRead(r, len(body))
-	defer releaseClientBody(body)
-
-	req, rawBody, err := responses.DecodeRequest(body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
-		return
-	}
-	markParsed(r)
-
-	projection := responses.ResponsesToCore(req)
-	restoreOutputBudget(r, req.Model, rawBody)
-	markCore(r)
-
-	turn := s.prepareTurnTimed(requestTimingOf(r), scopeFromRequest(r), laneFromRequest(r), projection.Msgs)
-	markPrepared(r)
-	turn.PluginMode = s.pluginModeFromRequest(r)
-	turn.BiliFixedTokens = s.biliFixedTokens(projection.Msgs, "responses", noteModeFromRawTools(req.Tools), turn.PluginMode)
-	s.serveResponsesTurn(w, r, req, rawBody, projection, turn)
-}
-
-func (s *Server) serveResponsesTurn(w http.ResponseWriter, r *http.Request, req *responses.ResponsesRequestBody, rawBody map[string]jsonkit.RawMessage, projection responses.ResponsesProjection, turn *preparedTurn) {
-	tools := req.Tools
-	if !turn.PluginMode {
-		merged, err := s.responsesOutboundTools(req.Tools)
-		if err != nil {
-			s.logf("[server] responses outbound tools: %v", err)
-			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound tools")
-			return
-		}
-		tools = merged
-	}
-	lane := &responsesLane{
-		s:          s,
-		rawBody:    rawBody,
-		projection: projection,
-		tools:      tools,
-		streamed:   req.Stream != nil && *req.Stream,
-	}
-	rendered, rerr := lane.Render(turn)
-	if rerr != nil {
-		s.logf("[server] responses rebuild input: %v", rerr)
-		writeError(w, http.StatusInternalServerError, "api_error", "failed to rebuild response input")
-		return
-	}
-	s.serveTurnLoop(w, r, lane, rendered)
 }
 
 // recordResponsesUsage feeds one completed response envelope into the stats
@@ -156,16 +92,10 @@ func (s *Server) responsesOutboundTools(clientTools []jsonkit.RawMessage) ([]jso
 	return tools, nil
 }
 
-// buildResponsesOutboundBody starts from the client's raw JSON so unrelated
-// fields survive, then overrides only the lane-owned keys.
-func buildResponsesOutboundBody(rawBody map[string]jsonkit.RawMessage, input jsonkit.RawMessage, tools []jsonkit.RawMessage, stream bool) ([]byte, error) {
-	return responses.EncodeRequestBody(rawBody, input, tools, stream)
-}
-
 // responsesACPCalls partitions a response's output into proxy-owned function
-// calls and reports whether it also carries a client-owned call. A round may
-// mix both: the ACP calls are committed locally and stripped from the response,
-// while the client's own calls are handed back to the host.
+// calls and reports whether it also carries a client-owned tool item. A round
+// may mix both; when it does, the shared driver ends the turn without executing
+// any ACP call, and the proxy-owned items are stripped from the relayed body.
 func (s *Server) responsesACPCalls(output []jsonkit.RawMessage, isACP func(string) bool) ([]acpCall, bool) {
 	calls := make([]acpCall, 0, len(output))
 	clientTool := false
@@ -186,6 +116,13 @@ func (s *Server) responsesACPCalls(output []jsonkit.RawMessage, isACP func(strin
 			}
 			calls = append(calls, acpCall{ID: callID, Name: item.Name, Input: decodeResponsesArguments(item.Arguments)})
 		case "custom_tool_call":
+			clientTool = true
+		case "message", "reasoning", "":
+			// Not a tool item.
+		default:
+			// Every other output item is a client-owned tool item (for example
+			// computer_call, web_search_call, file_search_call, mcp_call,
+			// local_shell_call, image_generation_call, code_interpreter_call).
 			clientTool = true
 		}
 	}
@@ -247,186 +184,6 @@ func decodeResponsesArguments(raw jsonkit.RawMessage) jsonkit.RawMessage {
 		return jsonkit.RawMessage(trimmed)
 	}
 	return jsonkit.RawMessage("{}")
-}
-
-func responsesFunctionCallOutput(result toolResult) jsonkit.RawMessage {
-	data, err := jsonkit.Marshal(map[string]any{
-		"type":    "function_call_output",
-		"call_id": result.id,
-		"output":  result.text,
-	})
-	if err != nil {
-		return jsonkit.RawMessage(`{"type":"function_call_output","call_id":"","output":""}`)
-	}
-	return data
-}
-
-func responsesItemsJSON(items []jsonkit.RawMessage) jsonkit.RawMessage {
-	if items == nil {
-		items = []jsonkit.RawMessage{}
-	}
-	data, err := jsonkit.Marshal(items)
-	if err != nil {
-		return jsonkit.RawMessage("[]")
-	}
-	return data
-}
-
-// writeResponsesSSE synthesizes a Responses API event stream for a client that
-// asked for streaming while the upstream request stayed non-streaming.
-func writeResponsesSSE(w http.ResponseWriter, body []byte) {
-	var envelope responsesEnvelope
-	_ = jsonkit.Unmarshal(body, &envelope)
-
-	base := make(map[string]jsonkit.RawMessage)
-	if err := jsonkit.Unmarshal(body, &base); err != nil || base == nil {
-		base = make(map[string]jsonkit.RawMessage)
-	}
-
-	id := envelope.ID
-	if id == "" {
-		var value string
-		if raw, ok := base["id"]; ok && jsonkit.Unmarshal(raw, &value) == nil {
-			id = value
-		}
-	}
-	if id == "" {
-		id = fmt.Sprintf("resp_%d", time.Now().UnixNano())
-	}
-	createdAt := envelope.CreatedAt
-	if createdAt == 0 {
-		createdAt = time.Now().Unix()
-	}
-	model := envelope.Model
-	if model == "" {
-		var value string
-		if raw, ok := base["model"]; ok && jsonkit.Unmarshal(raw, &value) == nil {
-			model = value
-		}
-	}
-
-	header := w.Header()
-	header.Set("Content-Type", "text/event-stream; charset=utf-8")
-	header.Set("Cache-Control", "no-cache")
-	header.Set("X-Accel-Buffering", "no")
-	header.Del("Content-Length")
-	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
-	stream := &responsesSSE{w: w, flusher: flusher}
-
-	responseMeta := func(status string) map[string]jsonkit.RawMessage {
-		response := make(map[string]jsonkit.RawMessage, len(base)+6)
-		for key, value := range base {
-			response[key] = value
-		}
-		response["id"] = mustRawJSON(id)
-		response["object"] = jsonkit.RawMessage(`"response"`)
-		response["created_at"] = mustRawJSON(createdAt)
-		response["model"] = mustRawJSON(model)
-		response["status"] = mustRawJSON(status)
-		return response
-	}
-
-	created := responseMeta("in_progress")
-	created["output"] = jsonkit.RawMessage("[]")
-	stream.send("response.created", map[string]any{"type": "response.created", "response": created})
-
-	for index, raw := range envelope.Output {
-		var item responsesEnvelopeItem
-		if err := jsonkit.Unmarshal(raw, &item); err != nil {
-			continue
-		}
-		itemID := item.ID
-		if itemID == "" {
-			itemID = fmt.Sprintf("item_%d", index)
-		}
-		switch item.Type {
-		case "message":
-			stream.send("response.output_item.added", map[string]any{
-				"type":         "response.output_item.added",
-				"output_index": index,
-				"item":         responsesMessageAddedItem(raw),
-			})
-			var parts []responsesContentPart
-			_ = jsonkit.Unmarshal(item.Content, &parts)
-			for contentIndex, part := range parts {
-				if part.Type != "output_text" {
-					continue
-				}
-				stream.send("response.output_text.delta", map[string]any{
-					"type":          "response.output_text.delta",
-					"item_id":       itemID,
-					"output_index":  index,
-					"content_index": contentIndex,
-					"delta":         part.Text,
-					"logprobs":      []any{},
-				})
-				stream.send("response.output_text.done", map[string]any{
-					"type":          "response.output_text.done",
-					"item_id":       itemID,
-					"output_index":  index,
-					"content_index": contentIndex,
-					"text":          part.Text,
-					"logprobs":      []any{},
-				})
-			}
-			stream.send("response.output_item.done", map[string]any{
-				"type":         "response.output_item.done",
-				"output_index": index,
-				"item":         raw,
-			})
-		case "function_call":
-			stream.send("response.output_item.added", map[string]any{
-				"type":         "response.output_item.added",
-				"output_index": index,
-				"item":         responsesFunctionCallAddedItem(raw),
-			})
-			var arguments string
-			if err := jsonkit.Unmarshal(item.Arguments, &arguments); err == nil && arguments != "" {
-				stream.send("response.function_call_arguments.delta", map[string]any{
-					"type":         "response.function_call_arguments.delta",
-					"item_id":      itemID,
-					"output_index": index,
-					"delta":        arguments,
-				})
-				stream.send("response.function_call_arguments.done", map[string]any{
-					"type":         "response.function_call_arguments.done",
-					"item_id":      itemID,
-					"output_index": index,
-					"arguments":    arguments,
-				})
-			}
-			stream.send("response.output_item.done", map[string]any{
-				"type":         "response.output_item.done",
-				"output_index": index,
-				"item":         raw,
-			})
-		default:
-			stream.send("response.output_item.added", map[string]any{
-				"type":         "response.output_item.added",
-				"output_index": index,
-				"item":         raw,
-			})
-			stream.send("response.output_item.done", map[string]any{
-				"type":         "response.output_item.done",
-				"output_index": index,
-				"item":         raw,
-			})
-		}
-	}
-
-	completed := responseMeta("completed")
-	if envelope.Output != nil {
-		encoded, err := jsonkit.Marshal(envelope.Output)
-		if err == nil {
-			completed["output"] = encoded
-		}
-	} else if raw, ok := base["output"]; ok {
-		completed["output"] = raw
-	} else {
-		completed["output"] = jsonkit.RawMessage("[]")
-	}
-	stream.send("response.completed", map[string]any{"type": "response.completed", "response": completed})
 }
 
 type responsesSSE struct {

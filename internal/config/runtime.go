@@ -10,9 +10,7 @@ import (
 
 // Runtime is the resolved host-side configuration the server and proxy need.
 type Runtime struct {
-	File          *FileConfig
-	ImageBilling  string
-	ImageTokenCap int
+	File *FileConfig
 	// MessageTimestamps appends the tag time attribute (and the prompt's
 	// ordering rule). Off leaves both byte-identical to pre-timestamp builds.
 	MessageTimestamps bool
@@ -36,21 +34,6 @@ func Resolve(flagPath string) (*Runtime, error) {
 	}
 	r := &Runtime{File: file}
 
-	r.ImageBilling = "auto"
-	if v, ok := rawString(file.Raw, "imageBilling"); ok && strings.TrimSpace(v) != "" {
-		r.ImageBilling = strings.ToLower(strings.TrimSpace(v))
-	}
-	if v := strings.ToLower(strings.TrimSpace(os.Getenv("BILI_IMAGE_BILLING"))); v == "pixels" || v == "bytes" {
-		r.ImageBilling = v
-	}
-	if v, ok := rawInt(file.Raw, "imageTokenCap"); ok && v > 0 {
-		r.ImageTokenCap = v
-	}
-	if v := strings.TrimSpace(os.Getenv("BILI_IMAGE_TOKEN_CAP")); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
-			r.ImageTokenCap = parsed
-		}
-	}
 	r.MessageTimestamps = true
 	if v, ok := rawBool(file.Raw, "compress", "messageTimestamps"); ok {
 		r.MessageTimestamps = v

@@ -4,12 +4,11 @@ import (
 	"billioncontext/internal/jsonkit"
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
-
-	"billioncontext/internal/wire/google"
 )
 
 // googleStreamWriter emits a Gemini streaming response either as SSE frames or
@@ -80,10 +79,12 @@ func (g *googleStreamWriter) end() {
 type googleStreamRound struct {
 	calls      []acpCall
 	clientTool bool
-	parts      []google.GooglePart
+	parts      []googleUpstreamPart
 	tail       []byte
 	seen       bool
 	compat     bool
+	readErr    error
+	errBody    []byte
 }
 
 // serveGoogleStream relays a native Gemini stream. Visible parts are forwarded
@@ -97,6 +98,10 @@ func (s *Server) readGoogleStreamRound(writer *googleStreamWriter, resp *http.Re
 	var round googleStreamRound
 	consume := func(data []byte) {
 		if len(strings.TrimSpace(string(data))) == 0 {
+			return
+		}
+		if rawErr, ok := upstreamErrorPayload(data); ok {
+			round.errBody = rawErr
 			return
 		}
 		round.seen = true
@@ -124,16 +129,34 @@ func (s *Server) readGoogleStreamRound(writer *googleStreamWriter, resp *http.Re
 		for {
 			_, data, readErr := readSSEEvent(reader)
 			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) {
+					round.readErr = readErr
+				}
 				break
 			}
 			if string(data) == "[DONE]" {
 				break
 			}
 			consume(data)
+			if len(round.errBody) > 0 {
+				break
+			}
 		}
 		return round
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		round.readErr = readErr
+		return round
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		round.readErr = io.ErrUnexpectedEOF
+		return round
+	}
+	if rawErr, ok := upstreamErrorPayload(body); ok {
+		round.errBody = rawErr
+		return round
+	}
 	var chunks []jsonkit.RawMessage
 	if err := jsonkit.Unmarshal(body, &chunks); err != nil {
 		writer.frame(body)
@@ -143,6 +166,9 @@ func (s *Server) readGoogleStreamRound(writer *googleStreamWriter, resp *http.Re
 	}
 	for _, chunk := range chunks {
 		consume(chunk)
+		if len(round.errBody) > 0 {
+			break
+		}
 	}
 	return round
 }
@@ -151,7 +177,7 @@ func (s *Server) readGoogleStreamRound(writer *googleStreamWriter, resp *http.Re
 // returns the chunk to forward (nil when nothing visible remains), the calls it
 // removed, the full original parts for conversation replay, and whether the
 // chunk carries finishReason/usageMetadata that must wait for the ACP verdict.
-func googleStreamChunk(data []byte, isACP func(string) bool) ([]byte, []acpCall, bool, []google.GooglePart, bool, error) {
+func googleStreamChunk(data []byte, isACP func(string) bool) ([]byte, []acpCall, bool, []googleUpstreamPart, bool, error) {
 	var chunk map[string]jsonkit.RawMessage
 	if err := jsonkit.Unmarshal(data, &chunk); err != nil {
 		return data, nil, false, nil, false, err
@@ -175,12 +201,12 @@ func googleStreamChunk(data []byte, isACP func(string) bool) ([]byte, []acpCall,
 	}
 
 	calls := make([]acpCall, 0)
-	replay := make([]google.GooglePart, 0, len(rawParts))
+	replay := make([]googleUpstreamPart, 0, len(rawParts))
 	kept := make([]jsonkit.RawMessage, 0, len(rawParts))
 	clientTool := false
 	removed := false
 	for _, rawPart := range rawParts {
-		var part google.GooglePart
+		var part googleUpstreamPart
 		_ = jsonkit.Unmarshal(rawPart, &part)
 		replay = append(replay, part)
 		var object map[string]jsonkit.RawMessage

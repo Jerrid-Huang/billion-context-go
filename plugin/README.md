@@ -34,6 +34,21 @@ The only supported way to restore dsh's stock budget is to remove the
 `maxRequestImages` / `maxRequestImageBytes` entries from the profile patch; the
 plugin will raise them again on the next boot.
 
+## DSH output-token clamp
+
+dsh's pi-ai clamps `max_tokens` / `max_completion_tokens` against its own
+estimate of the *uncompressed* local context. Bili compresses only after the
+request leaves the harness, so long sessions can receive
+`"max_completion_tokens": 1` and end after one token with
+`finish_reason: "length"` even though the proxy reports only a fraction of the
+window in use.
+
+The dsh adapter restores any top-level output limit below the live request
+header's configured `maxTokens` (falling back to the resolved model max output)
+before forwarding, effectively skipping that clamp while the proxy is active.
+Only string request bodies are rewritten; `Request` objects with stream bodies
+are left untouched.
+
 ## Modes
 
 The proxy runs in one of two modes (`mode` in the proxy config or
@@ -74,12 +89,10 @@ wins when several are set.
 
 ### Context window
 
-The Go proxy sizes compression against the context window the plugin stamps
-(`x-bili-plugin-context-window`). The proxy honors that header only when the
-stamped model (`x-bili-plugin-model`) matches the request body's model, so a
-plugin stamps both or neither. Native adapters read the host's own model
-registry when the host exposes one (dsh: `ctx.llm.resolveModelInfo`, pi:
-`ctx.model`); every adapter also accepts these environment fallbacks:
+Native adapters read the host's own model registry when the host exposes one
+(dsh: `ctx.llm.resolveModelInfo`, pi: `ctx.model`) and stamp it as
+`x-bili-plugin-context-window` / `x-bili-plugin-max-output` alongside
+`x-bili-plugin-model`; every adapter also accepts these environment fallbacks:
 
 ```bash
 export BILI_GO_MODEL="group/deepseek-flash-free"
@@ -87,7 +100,9 @@ export BILI_GO_CONTEXT_WINDOW=1000000
 export BILI_GO_MAX_OUTPUT=64000
 ```
 
-Without them the proxy keeps its configured `modelContextLimit`.
+Without them the plugin omits those headers. The Go proxy does not configure a
+separate context-window limit; compression is triggered by upstream
+context-overflow responses.
 
 ## Platform support
 
@@ -135,14 +150,11 @@ This package is a thin client for the Go proxy, not a port of the reference
 
 ## Tests
 
-The tests use `node:test` + `node:assert/strict` and import the compiled
-output from `dist/`, so build first:
+This checkout has no local plugin test suite. Typecheck and compile the
+published JavaScript with:
 
 ```bash
 cd plugin
+./node_modules/.bin/tsc -p tsconfig.json --noEmit
 ./node_modules/.bin/tsc -p tsconfig.json
-node --test test/*.test.mjs
 ```
-
-Run one file with `node --test test/integration.test.mjs`. The reusable fake
-proxy lives in `test/helpers/fake-proxy.mjs`.

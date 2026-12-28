@@ -15,8 +15,6 @@ type Settings struct {
 	// AgentRetentionMS is how long one finished request's view stays addressable
 	// by /__bili/plugin/tool in agent mode.
 	AgentRetentionMS int `json:"agentRetentionMs"`
-	// ContextTarget is the token count the nudge asks the model to stay under.
-	ContextTarget int `json:"contextTarget"`
 }
 
 // SettingsDirName is the per-user directory under the OS config root.

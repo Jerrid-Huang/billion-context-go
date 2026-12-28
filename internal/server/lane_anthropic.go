@@ -1,26 +1,20 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 
-	"fmt"
-
 	"billioncontext/internal/jsonkit"
-	"billioncontext/internal/wire/anthropic"
 )
 
-// anthropicLane owns the Anthropic wire: it renders the wire messages, encodes
-// and posts the body, decodes one message and relays it. The round loop, the ACP
-// interception and the overflow fold are shared.
+// anthropicLane owns the Anthropic wire response path for the pipeline
+// session: it encodes and posts the rendered body, decodes one message and
+// relays it. The round loop, the ACP interception and the failure accounting
+// are shared.
 type anthropicLane struct {
-	s             *Server
-	req           *anthropic.AnthropicRequestBody
-	rawBody       map[string]jsonkit.RawMessage
-	systemOut     jsonkit.RawMessage
-	cacheControls map[string]jsonkit.RawMessage
-	tools         []jsonkit.RawMessage
-	messages      []anthropic.AnthropicWireMessage
-	last          upstreamMessage
+	s       *Server
+	streams bool
+	last    upstreamMessage
 	// streaming state
 	nextLocal   int
 	lastRound   anthropicStreamRound
@@ -30,9 +24,7 @@ type anthropicLane struct {
 
 func (l *anthropicLane) name() string { return "anthropic" }
 
-func (l *anthropicLane) Streams() bool {
-	return l.req.Stream != nil && *l.req.Stream
-}
+func (l *anthropicLane) Streams() bool { return l.streams }
 
 func (l *anthropicLane) Stream(w http.ResponseWriter, r *http.Request, turn *preparedTurn) {
 	l.s.serveStreamLoop(w, r, l, l, turn)
@@ -40,7 +32,7 @@ func (l *anthropicLane) Stream(w http.ResponseWriter, r *http.Request, turn *pre
 
 // StreamBody encodes the current view as a streaming request.
 func (l *anthropicLane) StreamBody(turn *preparedTurn) ([]byte, error) {
-	return buildOutboundBodyStream(l.rawBody, l.systemOut, l.tools, l.messages)
+	return l.s.pipelinePrepareBody(turn)
 }
 
 // Open posts the streaming body upstream.
@@ -67,13 +59,21 @@ func (l *anthropicLane) Round(w http.ResponseWriter, flusher http.Flusher, resp 
 		l.lastUsage = res.usage
 		l.totalOutput += usageOutputTokens(res.usage)
 	}
-	if res.aborted || !res.messageSeen {
+	if len(res.errBody) > 0 {
+		return streamRound{ErrBody: res.errBody, Err: "upstream stream error"}
+	}
+	if res.aborted {
 		return streamRound{Stop: true}
+	}
+	if streamClientDisconnected(resp, res.readErr) {
+		return streamRound{Stop: true}
+	}
+	if !res.messageSeen {
+		return streamRound{Err: "upstream stream ended before any content"}
 	}
 	if res.readErr != nil && res.finishRaw == nil {
 		l.s.logf("[server] streaming upstream: %v", res.readErr)
-		sseError(w, flusher, "api_error", "upstream stream ended before a finish reason")
-		return streamRound{Stop: true}
+		return streamRound{Err: "upstream stream ended before a finish reason"}
 	}
 	acpOnly := len(res.acpCalls) > 0 && !res.clientTool
 	return streamRound{Calls: res.acpCalls, ClientTool: res.clientTool, Done: !acpOnly}
@@ -113,16 +113,14 @@ func (l *anthropicLane) Fail(w http.ResponseWriter, flusher http.Flusher, messag
 }
 
 func (l *anthropicLane) Render(turn *preparedTurn) (*preparedTurn, error) {
-	turn = l.s.refreshPreparedTurn(turn)
-	l.messages = l.s.renderAnthropicMessages(turn, l.cacheControls)
-	return turn, nil
+	return l.s.pipelineRematchRender(turn)
 }
 
 func (l *anthropicLane) Body(turn *preparedTurn) ([]byte, error) {
-	return buildOutboundBody(l.rawBody, l.systemOut, l.tools, l.messages)
+	return l.s.pipelinePrepareBody(turn)
 }
 
-func (l *anthropicLane) Release(body []byte) { anthropic.ReleaseRequestBody(body) }
+func (l *anthropicLane) Release(body []byte) {}
 
 func (l *anthropicLane) Post(r *http.Request, body []byte) (*http.Response, error) {
 	return l.s.postUpstream(r, body)
@@ -154,18 +152,4 @@ func (l *anthropicLane) Limit(turn *preparedTurn) ([]byte, error) {
 
 func (l *anthropicLane) Relay(w http.ResponseWriter, status int, header http.Header, body []byte) {
 	relayBytes(w, status, header, body)
-}
-
-func (l *anthropicLane) Emergency(w http.ResponseWriter, r *http.Request, turn *preparedTurn, failedChars, status int) {
-	l.s.triggerAnthropicEmergency(w, r, turn, l.rawBody, l.req.System, l.cacheControls, failedChars, status)
-}
-
-func (l *anthropicLane) Fold(r *http.Request, turn *preparedTurn, failedChars int) (int, error) {
-	return l.s.anthropicFold(r, turn, l.rawBody, l.systemOut, l.cacheControls, failedChars)
-}
-
-// Replay is a no-op: without a flat session there is nothing to fold, and the
-// driver counts the round as a failure.
-func (l *anthropicLane) Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn, bool, error) {
-	return turn, false, nil
 }

@@ -7,11 +7,12 @@
 
 ## 为什么重写
 
-- **性能。** 请求/响应编解码和扁平单元账本都用 Go 实现。请求体只解析一次，
-  压缩历史按哈希序列匹配，常见路径不需要 Node 运行时和额外的进程跳转。
-- **精简存储。** 数据库只有三张表：`summary_blocks`、`stats`、
-  `schema_version`。没有 session store、MCP server、snapshot renderer、
-  cache ledger 或网页 session browser。
+- **性能。** 请求/响应编解码和 raw-hash 流水线账本都用 Go 实现。请求体只解析一次，
+  压缩历史按原始 32 字节 unit hash 匹配，常见路径不需要 Node 运行时和额外的进程跳转。
+- **精简存储。** 数据库中实际使用的表有三张：`pipeline_blocks`（raw 32 字节 hash，
+  物理删除）、`stats`（协议上报的 cached/uncached 输入与输出总量）、
+  `schema_version`。旧的扁平账本已改名为 `summary_blocks_legacy` 保留，不做迁移。
+  没有 session store、MCP server、snapshot renderer、cache ledger 或网页 session browser。
 - **迁移。** [bili-migrate](https://github.com/Jerrid-Huang/bili-migrate)
   可以在 PostgreSQL 和 SQLite 之间迁移账本，便于搬迁或备份部署。
 
@@ -62,7 +63,8 @@ node dist/install.js install <agent> --proxy http://127.0.0.1:8787
 
 这是原 [billion-context](https://github.com/ranxianglei/billion-context)
 TypeScript 项目的 Go 重写。插件协议和 wire 行为遵循原项目；
-本实现刻意更小，并聚焦性能。
+本实现刻意更小，并聚焦性能。当前流水线规格见
+[docs/pipeline-redesign-spec.md](docs/pipeline-redesign-spec.md)。
 
 ## 迁移
 

@@ -1,5 +1,5 @@
 build/
-/bili-import-ts
+todo/
 /bili-migrate
 *.log
 *.db

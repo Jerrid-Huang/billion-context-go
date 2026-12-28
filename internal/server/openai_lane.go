@@ -2,15 +2,9 @@ package server
 
 import (
 	"billioncontext/internal/jsonkit"
-	"errors"
-	"fmt"
-	"io"
-	"net/http"
+	"bytes"
 	"strings"
 	"time"
-
-	"billioncontext/internal/acp"
-	"billioncontext/internal/wire/openai"
 )
 
 // openAIChatPath is the upstream path for OpenAI Chat Completions.
@@ -61,162 +55,44 @@ type openAIUpstreamResponse struct {
 	Usage   jsonkit.RawMessage     `json:"usage"`
 }
 
-// ServeOpenAI handles OpenAI Chat Completions requests.
-func (s *Server) ServeOpenAI(w http.ResponseWriter, r *http.Request) {
-	body, err := readClientBody(r)
-	if err != nil {
-		var maxBytes *http.MaxBytesError
-		if errors.As(err, &maxBytes) {
-			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds 100 MiB")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
-		return
-	}
-
-	markRead(r, len(body))
-	defer releaseClientBody(body)
-
-	req, rawBody, err := openai.DecodeRequest(body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
-		return
-	}
-	markParsed(r)
-
-	flat := openai.OpenAIToCore(req)
-	restoreOutputBudget(r, req.Model, rawBody)
-	markCore(r)
-	turn := s.prepareTurnTimed(requestTimingOf(r), scopeFromRequest(r), laneFromRequest(r), flat.Msgs)
-	markPrepared(r)
-	turn.PluginMode = s.pluginModeFromRequest(r)
-	names := make([]string, 0, len(req.Tools))
-	for _, tool := range req.Tools {
-		names = append(names, tool.Function.Name)
-	}
-	turn.BiliFixedTokens = s.biliFixedTokens(flat.Msgs, "openai", acp.NoteMode(names), turn.PluginMode)
-
-	s.serveOpenAITurn(w, r, req, rawBody, flat.SystemText, turn)
-}
-
-// serveOpenAITurn builds the outbound request, runs the ACP tool loop, and
-// relays or synthesizes the client response.
-func (s *Server) serveOpenAITurn(w http.ResponseWriter, r *http.Request, req *openai.OpenAIRequestBody, rawBody map[string]jsonkit.RawMessage, systemText string, turn *preparedTurn) {
-	clientStreams := openAIClientStreams(req, rawBody)
-	lane := &openAILane{s: s, req: req, rawBody: rawBody, system: systemText, streams: clientStreams}
-	if !turn.PluginMode {
-		merged, err := s.openAIOutboundTools(req.Tools)
-		if err != nil {
-			s.logf("[server] merge OpenAI tools: %v", err)
-			writeError(w, http.StatusInternalServerError, "api_error", "failed to build outbound tools")
-			return
-		}
-		lane.tools = merged
-	}
-	rendered, rerr := lane.Render(turn)
-	if rerr != nil {
-		s.logf("[server] render OpenAI request: %v", rerr)
-		writeError(w, http.StatusInternalServerError, "api_error", "failed to render the request")
-		return
-	}
-	s.serveTurnLoop(w, r, lane, rendered)
-}
-
-// rerenderOpenAIWithTail rebuilds the rendered head against the current session
-// state and re-appends the tool exchange accumulated during this turn. It is
-// used both after an ACP tool round and after overflow recovery compressed the
-// history mid-turn.
-func (s *Server) rerenderOpenAIWithTail(turn *preparedTurn, systemText string, messages []openai.OpenAIMessage, headLen int) ([]openai.OpenAIMessage, int, *preparedTurn) {
-	messages = openai.HardenAssistantContent(messages)
-	freshHead, freshTurn := s.rerenderOpenAIHead(turn, systemText)
-	if len(freshHead) == 0 || freshTurn == nil || headLen < 0 || headLen > len(messages) {
-		return messages, headLen, turn
-	}
-	tail := append([]openai.OpenAIMessage(nil), messages[headLen:]...)
-	return append(freshHead, tail...), len(freshHead), freshTurn
-}
-
-// rerenderOpenAIHead renders this turn's inbound history against the CURRENT
-// session state. The tool loop calls it between rounds so a compress executed
-// inside the loop applies immediately: the kernel re-renders every round, and
-// waiting for the client's next request would resend the folded history once
-// more.
-func (s *Server) rerenderOpenAIHead(turn *preparedTurn, systemText string) ([]openai.OpenAIMessage, *preparedTurn) {
-	if turn == nil {
-		return nil, turn
-	}
-	fresh := s.refreshPreparedTurn(turn)
-	messages := openai.HardenAssistantContent(openai.CoreToOpenAI(fresh.Messages))
-	systemParts := make([]string, 0, 2)
-	if fresh.System != "" {
-		systemParts = append(systemParts, fresh.System+SystemBoundaryNote)
-	}
-	if systemText != "" {
-		systemParts = append(systemParts, systemText)
-	}
-	messages = openai.InjectOpenAISystem(messages, systemParts)
-	return messages, fresh
-}
-
-// openAIOutboundTools keeps the client declarations and appends the ACP and
-// image tool surfaces for the OpenAI wire.
-func (s *Server) openAIOutboundTools(clientTools []openai.OpenAITool) ([]jsonkit.RawMessage, error) {
-	out := make([]jsonkit.RawMessage, 0, len(clientTools)+len(acp.Names)+1)
-	for _, tool := range clientTools {
-		if isAcpToolName(tool.Function.Name) || isRetiredACPToolName(tool.Function.Name) {
-			continue
-		}
-		encoded, err := jsonkit.Marshal(tool)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, encoded)
-	}
-	names := make([]string, 0, len(clientTools))
-	for _, tool := range clientTools {
-		names = append(names, tool.Function.Name)
-	}
-	for _, tool := range acp.OpenAIFor(acp.NoteMode(names)) {
-		encoded, err := jsonkit.Marshal(tool)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, encoded)
-	}
-	return out, nil
-}
-
-func openAIClientStreams(req *openai.OpenAIRequestBody, rawBody map[string]jsonkit.RawMessage) bool {
-	if req != nil && req.Stream != nil {
-		return *req.Stream
-	}
-	raw, ok := rawBody["stream"]
-	if !ok {
-		return false
-	}
-	var value bool
-	if err := jsonkit.Unmarshal(raw, &value); err != nil {
-		return false
-	}
-	return value
-}
-
 func openAIContentText(raw jsonkit.RawMessage) string {
-	if len(raw) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return ""
 	}
-	var content openai.OpenAIContent
-	if err := jsonkit.Unmarshal(raw, &content); err != nil {
+	doc, err := jsonkit.ParseBytes(trimmed)
+	if err != nil {
 		return ""
 	}
-	switch {
-	case content.IsString:
-		return content.Str
-	case content.IsArray:
+	switch doc.Kind {
+	case jsonkit.KindString:
+		var text string
+		if jsonkit.Unmarshal(trimmed, &text) != nil {
+			return ""
+		}
+		return text
+	case jsonkit.KindArray:
 		var b strings.Builder
-		for _, part := range content.Parts {
-			if part.Text != nil {
-				b.WriteString(*part.Text)
+		for _, item := range doc.Array {
+			if item.Kind != jsonkit.KindObject {
+				continue
+			}
+			var text *string
+			for _, field := range item.Object {
+				if field.Key != "text" {
+					continue
+				}
+				text = nil
+				if field.Value.Kind != jsonkit.KindString {
+					continue
+				}
+				var decoded string
+				if jsonkit.BindValue(trimmed, field.Value, &decoded, false) == nil {
+					text = &decoded
+				}
+			}
+			if text != nil {
+				b.WriteString(*text)
 			}
 		}
 		return b.String()
@@ -225,14 +101,11 @@ func openAIContentText(raw jsonkit.RawMessage) string {
 	}
 }
 
-func openAIStringContent(text string) openai.OpenAIContent {
-	return openai.OpenAIContent{IsString: true, Str: text}
-}
-
 // openAIToolCallSplit partitions one response's calls into proxy-owned ACP
-// calls and reports whether the message also carries a client-owned call. A
-// round may mix both: the ACP calls are committed locally and stripped from the
-// response, while the client call is handed back to the host.
+// calls and reports whether the message also carries a client-owned call. If a
+// round mixes both, it ends the turn without executing any ACP call: the proxy
+// calls are stripped from the response and the client call is handed back to
+// the host.
 func openAIToolCallSplit(message openAIUpstreamMessage, isACP func(string) bool) ([]acpCall, bool) {
 	calls := make([]acpCall, 0, len(message.ToolCalls)+1)
 	clientTool := false
@@ -335,42 +208,6 @@ func openAIArguments(raw string) jsonkit.RawMessage {
 	return jsonkit.RawMessage(trimmed)
 }
 
-func openAIAssistantEcho(message openAIUpstreamMessage) openai.OpenAIMessage {
-	var content openai.OpenAIContent
-	if len(message.Content) > 0 {
-		_ = jsonkit.Unmarshal(message.Content, &content)
-	}
-	echo := openai.OpenAIMessage{
-		Role:             "assistant",
-		Content:          content,
-		ReasoningContent: message.ReasoningContent,
-	}
-	if len(message.ToolCalls) > 0 {
-		calls := make([]openai.OpenAIToolCall, 0, len(message.ToolCalls))
-		for _, call := range message.ToolCalls {
-			kind := call.Type
-			if kind == "" {
-				kind = "function"
-			}
-			calls = append(calls, openai.OpenAIToolCall{
-				ID:       call.ID,
-				Type:     kind,
-				Function: openai.OpenAIToolCallFunction{Name: call.Function.Name, Arguments: call.Function.Arguments},
-			})
-		}
-		echo.ToolCalls = calls
-	} else if message.FunctionCall != nil {
-		encoded, err := jsonkit.Marshal(map[string]string{
-			"name":      message.FunctionCall.Name,
-			"arguments": message.FunctionCall.Arguments,
-		})
-		if err == nil {
-			echo.Extra = map[string]jsonkit.RawMessage{"function_call": encoded}
-		}
-	}
-	return echo
-}
-
 func openAILoopLimitBody(parsed openAIUpstreamResponse, fallbackModel, text string) ([]byte, error) {
 	model := parsed.Model
 	if model == "" {
@@ -390,98 +227,4 @@ func openAILoopLimitBody(parsed openAIUpstreamResponse, fallbackModel, text stri
 			"finish_reason": "stop",
 		}},
 	})
-}
-
-// writeOpenAIStream synthesizes a chat.completion.chunk SSE response from an
-// already-complete upstream completion.
-func (s *Server) writeOpenAIStream(w http.ResponseWriter, req *openai.OpenAIRequestBody, parsed openAIUpstreamResponse, content string, toolCalls []openAIUpstreamToolCall, functionCall *openAIUpstreamFunctionCall) {
-	header := w.Header()
-	header.Set("Content-Type", "text/event-stream")
-	header.Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
-
-	id := parsed.ID
-	if id == "" {
-		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
-	}
-	created := parsed.Created
-	if created == 0 {
-		created = time.Now().Unix()
-	}
-	model := parsed.Model
-	if model == "" && req != nil {
-		model = req.Model
-	}
-
-	send := func(payload map[string]any) {
-		data, err := jsonkit.Marshal(payload)
-		if err != nil {
-			return
-		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	chunk := func(delta map[string]any, finishReason any) map[string]any {
-		return map[string]any{
-			"id":      id,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   model,
-			"choices": []any{map[string]any{
-				"index":         0,
-				"delta":         delta,
-				"finish_reason": finishReason,
-			}},
-		}
-	}
-
-	first := true
-	emitDelta := func(delta map[string]any) {
-		if first {
-			delta["role"] = "assistant"
-			first = false
-		}
-		send(chunk(delta, nil))
-	}
-
-	if content != "" {
-		emitDelta(map[string]any{"content": content})
-	}
-	for i, call := range toolCalls {
-		kind := call.Type
-		if kind == "" {
-			kind = "function"
-		}
-		emitDelta(map[string]any{
-			"tool_calls": []any{map[string]any{
-				"index": i,
-				"id":    call.ID,
-				"type":  kind,
-				"function": map[string]any{
-					"name":      call.Function.Name,
-					"arguments": call.Function.Arguments,
-				},
-			}},
-		})
-	}
-	if functionCall != nil && len(toolCalls) == 0 {
-		emitDelta(map[string]any{
-			"function_call": map[string]any{
-				"name":      functionCall.Name,
-				"arguments": functionCall.Arguments,
-			},
-		})
-	}
-	if first {
-		emitDelta(map[string]any{"content": ""})
-	}
-
-	send(chunk(map[string]any{}, "stop"))
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	if flusher != nil {
-		flusher.Flush()
-	}
 }

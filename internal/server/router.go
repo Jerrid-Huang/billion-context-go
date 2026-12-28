@@ -61,15 +61,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	proc := s.beginInflight(scopeFromRequest(r), laneName(lane))
 	defer s.endInflight(proc)
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	switch lane {
 	case laneAnthropic:
-		s.handleMessages(w, r)
+		s.ServePipelineAnthropic(w, r)
 	case laneOpenAI:
-		s.ServeOpenAI(w, r)
+		s.ServePipelineOpenAI(w, r)
 	case laneResponses:
-		s.ServeResponses(w, r)
+		s.ServePipelineResponses(w, r)
 	case laneGoogle:
-		s.ServeGoogle(w, r)
+		s.ServePipelineGoogle(w, r)
 	}
 }

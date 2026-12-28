@@ -2,21 +2,24 @@ package server
 
 import (
 	"billioncontext/internal/jsonkit"
-	"fmt"
 	"strings"
 	"sync"
 
 	"billioncontext/internal/storage"
 )
 
-// tokenUsage is one normalized provider usage sample.
+// tokenUsage is one normalized protocol-reported usage sample. Only values the
+// upstream protocol actually reports are recorded: Cached + Uncached is the
+// total input, Output is the total output, and no local token estimate is
+// maintained.
 type tokenUsage struct {
-	Input      int64
-	Cached     int64
-	Output     int64
-	Seen       bool
-	CachedSeen bool
+	Cached   int64
+	Uncached int64
+	Output   int64
+	Seen     bool
 }
+
+func (u tokenUsage) totalInput() int64 { return u.Cached + u.Uncached }
 
 // statsCounters holds process-wide counters. They survive restarts through the
 // single-row stats table; no per-session state is kept.
@@ -44,22 +47,14 @@ func (c *statsCounters) observe(usage tokenUsage) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.values.Requests++
-	c.values.InputTokens += usage.Input
+	c.values.InputTokens += usage.totalInput()
 	c.values.CachedTokens += usage.Cached
 	c.values.OutputTokens += usage.Output
 }
 
-func (c *statsCounters) noteFold(compressedTokens int) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.values.Folds++
-	c.values.CompressedTokens += int64(compressedTokens)
-}
-
+// cacheHitPct computes the cached-input share of total input. InputTokens is
+// the protocol-reported total input (cached + uncached); a zero input has no
+// hit rate.
 func cacheHitPct(input, cached int64) float64 {
 	if input <= 0 {
 		return 0
@@ -67,35 +62,8 @@ func cacheHitPct(input, cached int64) float64 {
 	return float64(int64(float64(cached)/float64(input)*1000+0.5)) / 10
 }
 
-// cacheToolReport renders the acp_cache ledger. The proxy keeps aggregate
-// counters rather than a per-request ledger, so full mode augments the same
-// totals with fold economics instead of inventing per-request splits.
-func (s *Server) cacheToolReport(detail string) string {
-	st := s.stats.snapshot()
-	var b strings.Builder
-	fmt.Fprintf(&b, "Prompt-cache ledger (proxy aggregate, all wires)\n\n")
-	fmt.Fprintf(&b, "requests: %d\n", st.Requests)
-	fmt.Fprintf(&b, "input tokens: %d\n", st.InputTokens)
-	fmt.Fprintf(&b, "cached input tokens: %d\n", st.CachedTokens)
-	fmt.Fprintf(&b, "uncached input tokens: %d\n", st.InputTokens-st.CachedTokens)
-	fmt.Fprintf(&b, "output tokens: %d\n", st.OutputTokens)
-	fmt.Fprintf(&b, "overall hit rate: %.2f%%\n", cacheHitPct(st.InputTokens, st.CachedTokens))
-	fmt.Fprintf(&b, "folds: %d\n", st.Folds)
-	fmt.Fprintf(&b, "compressed tokens: %d\n", st.CompressedTokens)
-	if strings.EqualFold(strings.TrimSpace(detail), "full") {
-		fmt.Fprintf(&b, "\nPer-request ledger is not retained by the Go proxy; the counters above are process aggregates.\n")
-	}
-	return b.String()
-}
-
 func (s *Server) recordUsage(wire string, raw jsonkit.RawMessage) {
 	s.stats.observe(parseWireUsage(wire, raw))
-	s.markStatsDirty()
-}
-
-// recordFold counts one successful compression and schedules a stats flush.
-func (s *Server) recordFold(compressedTokens int) {
-	s.stats.noteFold(compressedTokens)
 	s.markStatsDirty()
 }
 
@@ -121,7 +89,25 @@ func usageInt(m map[string]jsonkit.RawMessage, key string) (int64, bool) {
 		}
 		value = int64(floatValue)
 	}
+	if value < 0 {
+		return 0, false
+	}
 	return value, true
+}
+
+// splitCachedInput separates a protocol-reported total input and its cached
+// subset into cached and uncached input. A missing total falls back to the
+// cached subset so a partial usage block never produces negative input.
+func splitCachedInput(total int64, totalOK bool, cached int64, cachedOK bool) (int64, int64) {
+	if !totalOK {
+		if cachedOK {
+			total = cached
+		}
+	}
+	if cached > total {
+		cached = total
+	}
+	return cached, total - cached
 }
 
 func usageFromAnthropic(raw jsonkit.RawMessage) tokenUsage {
@@ -130,12 +116,14 @@ func usageFromAnthropic(raw jsonkit.RawMessage) tokenUsage {
 	cached, cachedOK := usageInt(m, "cache_read_input_tokens")
 	created, createdOK := usageInt(m, "cache_creation_input_tokens")
 	output, outputOK := usageInt(m, "output_tokens")
+	// Anthropic reports uncached input_tokens, cache_creation_input_tokens and
+	// cache_read_input_tokens separately; only cache_read is a cache hit.
+	uncached := input + created
 	return tokenUsage{
-		Input:      input + cached + created,
-		Cached:     cached + created,
-		Output:     output,
-		Seen:       inputOK || cachedOK || createdOK || outputOK,
-		CachedSeen: cachedOK || createdOK,
+		Cached:   cached,
+		Uncached: uncached,
+		Output:   output,
+		Seen:     inputOK || cachedOK || createdOK || outputOK,
 	}
 }
 
@@ -148,7 +136,8 @@ func usageFromOpenAI(raw jsonkit.RawMessage) tokenUsage {
 		cached, cachedOK = usageInt(details, "cached_tokens")
 	}
 	completion, completionOK := usageInt(m, "completion_tokens")
-	return tokenUsage{Input: prompt, Cached: cached, Output: completion, Seen: promptOK || completionOK || cachedOK, CachedSeen: cachedOK}
+	cached, uncached := splitCachedInput(prompt, promptOK, cached, cachedOK)
+	return tokenUsage{Cached: cached, Uncached: uncached, Output: completion, Seen: promptOK || completionOK || cachedOK}
 }
 
 func usageFromResponses(raw jsonkit.RawMessage) tokenUsage {
@@ -160,15 +149,22 @@ func usageFromResponses(raw jsonkit.RawMessage) tokenUsage {
 		cached, cachedOK = usageInt(details, "cached_tokens")
 	}
 	output, outputOK := usageInt(m, "output_tokens")
-	return tokenUsage{Input: input, Cached: cached, Output: output, Seen: inputOK || outputOK || cachedOK, CachedSeen: cachedOK}
+	cached, uncached := splitCachedInput(input, inputOK, cached, cachedOK)
+	return tokenUsage{Cached: cached, Uncached: uncached, Output: output, Seen: inputOK || outputOK || cachedOK}
 }
 
 func usageFromGoogle(raw jsonkit.RawMessage) tokenUsage {
 	m := decodeUsageMap(raw)
 	prompt, promptOK := usageInt(m, "promptTokenCount")
 	cached, cachedOK := usageInt(m, "cachedContentTokenCount")
-	output, outputOK := usageInt(m, "candidatesTokenCount")
-	return tokenUsage{Input: prompt, Cached: cached, Output: output, Seen: promptOK || outputOK || cachedOK, CachedSeen: cachedOK}
+	candidates, candidatesOK := usageInt(m, "candidatesTokenCount")
+	thoughts, thoughtsOK := usageInt(m, "thoughtsTokenCount")
+	cached, uncached := splitCachedInput(prompt, promptOK, cached, cachedOK)
+	output := candidates
+	if thoughtsOK {
+		output += thoughts
+	}
+	return tokenUsage{Cached: cached, Uncached: uncached, Output: output, Seen: promptOK || candidatesOK || thoughtsOK || cachedOK}
 }
 
 func parseWireUsage(wire string, raw jsonkit.RawMessage) tokenUsage {

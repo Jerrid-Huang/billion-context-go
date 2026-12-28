@@ -1,25 +1,20 @@
 package server
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 
 	"billioncontext/internal/jsonkit"
-	"billioncontext/internal/wire/responses"
 )
 
 // responsesLane is the Responses binding of the shared turn driver.
 type responsesLane struct {
-	s          *Server
-	rawBody    map[string]jsonkit.RawMessage
-	projection responses.ResponsesProjection
-	tools      []jsonkit.RawMessage
-	items      []jsonkit.RawMessage
-	headLen    int
-	streamed   bool
-	last       responsesEnvelope
-	lastBody   []byte
+	s        *Server
+	streamed bool
+	last     responsesEnvelope
+	lastBody []byte
 	// streaming state
 	match func(string) bool
 	run   *responsesStreamRun
@@ -36,7 +31,7 @@ func (l *responsesLane) Stream(w http.ResponseWriter, r *http.Request, turn *pre
 
 // StreamBody encodes the current input as a streaming request.
 func (l *responsesLane) StreamBody(turn *preparedTurn) ([]byte, error) {
-	return buildResponsesOutboundBody(l.rawBody, responsesItemsJSON(l.items), l.tools, true)
+	return l.s.pipelinePrepareBody(turn)
 }
 
 // Open posts the streaming body upstream.
@@ -54,13 +49,28 @@ func (l *responsesLane) Start(w http.ResponseWriter, r *http.Request) http.Flush
 // calls it carried.
 func (l *responsesLane) Round(w http.ResponseWriter, flusher http.Flusher, resp *http.Response, turn *preparedTurn, first bool) streamRound {
 	l.round++
-	if first && !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		return l.consumeJSON(resp)
-	}
 	if l.round > 1 {
 		l.run.resetRound()
 	}
-	l.consume(resp)
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return l.consumeJSON(resp)
+	}
+	readErr, seen := l.consume(resp)
+	if len(l.run.errBody) > 0 {
+		return streamRound{ErrBody: l.run.errBody, Err: "upstream stream error"}
+	}
+	if readErr != nil {
+		if streamClientDisconnected(resp, readErr) {
+			return streamRound{Stop: true}
+		}
+		return streamRound{Err: "failed to read upstream stream"}
+	}
+	if !seen {
+		if streamClientDisconnected(resp, nil) {
+			return streamRound{Stop: true}
+		}
+		return streamRound{Err: "upstream stream ended before any content"}
+	}
 	if l.run.created == nil {
 		l.run.created = map[string]jsonkit.RawMessage{
 			"id":     mustRawJSON("resp_billion_context"),
@@ -70,18 +80,26 @@ func (l *responsesLane) Round(w http.ResponseWriter, flusher http.Flusher, resp 
 		l.run.stream.send("response.created", map[string]any{"type": "response.created", "response": l.run.created})
 	}
 	l.run.suppressCreated = true
+	return l.finishRound(true)
+}
+
+// finishRound partitions the round's output into proxy-owned ACP calls and
+// client-visible items, relays what the client may see and reports what the
+// shared loop must execute next. streamed reports whether the round's visible
+// items were already forwarded live (SSE) or still need to be emitted (JSON
+// fallback).
+func (l *responsesLane) finishRound(streamed bool) streamRound {
 	calls, clientTool := l.s.responsesACPCalls(l.run.output, l.match)
 	if clientTool || len(calls) == 0 {
-		hideACP := false
-		if clientTool && len(calls) > 0 && turn.Flat != nil {
-			_, _ = l.s.applyFlatRound(turn, calls)
-			hideACP = true
-		}
-		l.run.emitRound(l.run.output, true, hideACP)
+		// A round that mixes ACP calls with a client-owned tool call ends the
+		// turn without executing any ACP call; hide the proxy-owned calls from
+		// the client just like the non-streaming Strip path does.
+		hideACP := len(calls) > 0
+		l.run.emitRound(l.run.output, streamed, hideACP)
 		l.run.complete()
 		return streamRound{Done: true}
 	}
-	l.run.emitRound(l.run.output, true, true)
+	l.run.emitRound(l.run.output, streamed, true)
 	if l.round >= l.s.maxRounds {
 		l.run.complete()
 		return streamRound{Done: true}
@@ -89,50 +107,68 @@ func (l *responsesLane) Round(w http.ResponseWriter, flusher http.Flusher, resp 
 	return streamRound{Calls: calls, ClientTool: clientTool}
 }
 
-// consume reads one round's SSE events into the run.
-func (l *responsesLane) consume(resp *http.Response) {
+// consume reads one round's SSE events into the run and reports any read error
+// plus whether the stream carried at least one event.
+func (l *responsesLane) consume(resp *http.Response) (error, bool) {
 	reader := newBufioReader(resp.Body)
+	seen := false
+	var readErr error
 	for {
-		event, data, readErr := readSSEEvent(reader)
-		if readErr != nil {
+		event, data, err := readSSEEvent(reader)
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
 			break
 		}
 		if event == "" && string(data) == "[DONE]" {
+			seen = true
 			break
 		}
+		seen = true
 		l.run.handle(event, data)
+		if len(l.run.errBody) > 0 {
+			break
+		}
 	}
 	l.run.finishOutput()
 	l.s.recordResponsesUsage(l.run.lastResponse)
+	return readErr, seen
 }
 
 // consumeJSON handles an upstream that ignored stream=true.
 func (l *responsesLane) consumeJSON(resp *http.Response) streamRound {
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		l.run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "failed to read upstream response"}})
-		return streamRound{Stop: true}
+		if streamClientDisconnected(resp, readErr) {
+			return streamRound{Stop: true}
+		}
+		return streamRound{Err: "failed to read upstream response"}
+	}
+	if rawErr, ok := upstreamErrorPayload(body); ok {
+		return streamRound{ErrBody: rawErr, Err: "upstream response error"}
 	}
 	var envelope responsesEnvelope
 	if err := jsonkit.Unmarshal(body, &envelope); err != nil {
-		l.run.stream.send("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "invalid upstream response"}})
-		return streamRound{Stop: true}
+		return streamRound{Err: "invalid upstream response"}
 	}
 	var response map[string]jsonkit.RawMessage
 	_ = jsonkit.Unmarshal(body, &response)
-	created := make(map[string]jsonkit.RawMessage, len(response)+2)
-	for key, value := range response {
-		created[key] = value
-	}
-	created["status"] = mustRawJSON("in_progress")
-	created["output"] = jsonkit.RawMessage("[]")
-	l.run.created = created
 	l.run.lastResponse = response
-	l.run.stream.send("response.created", map[string]any{"type": "response.created", "response": created})
-	l.run.emitRound(envelope.Output, false, false)
-	l.run.complete()
+	if l.run.created == nil {
+		created := make(map[string]jsonkit.RawMessage, len(response)+2)
+		for key, value := range response {
+			created[key] = value
+		}
+		created["status"] = mustRawJSON("in_progress")
+		created["output"] = jsonkit.RawMessage("[]")
+		l.run.created = created
+		l.run.stream.send("response.created", map[string]any{"type": "response.created", "response": created})
+	}
+	l.run.suppressCreated = true
+	l.run.output = envelope.Output
 	l.s.recordResponsesUsage(response)
-	return streamRound{Done: true}
+	return l.finishRound(false)
 }
 
 // Finish is a no-op: Round already completes the client stream.
@@ -140,7 +176,7 @@ func (l *responsesLane) Finish(w http.ResponseWriter, flusher http.Flusher, turn
 
 // FinishLimit closes the stream at the round limit.
 func (l *responsesLane) FinishLimit(w http.ResponseWriter, flusher http.Flusher, turn *preparedTurn) {
-	l.run.emitRound(l.run.output, true, false)
+	l.run.emitRound(l.run.output, true, true)
 	l.run.complete()
 }
 
@@ -150,19 +186,11 @@ func (l *responsesLane) Fail(w http.ResponseWriter, flusher http.Flusher, messag
 }
 
 func (l *responsesLane) Render(turn *preparedTurn) (*preparedTurn, error) {
-	turn = l.s.refreshPreparedTurn(turn)
-	head, err := l.s.renderResponsesItems(turn, l.projection)
-	if err != nil {
-		return turn, err
-	}
-	tail := l.items[l.headLen:]
-	l.items = append(head, tail...)
-	l.headLen = len(head)
-	return turn, nil
+	return l.s.pipelineRematchRender(turn)
 }
 
 func (l *responsesLane) Body(turn *preparedTurn) ([]byte, error) {
-	return buildResponsesOutboundBody(l.rawBody, responsesItemsJSON(l.items), l.tools, false)
+	return l.s.pipelinePrepareBody(turn)
 }
 
 func (l *responsesLane) Release([]byte) {}
@@ -195,25 +223,4 @@ func (l *responsesLane) Limit(turn *preparedTurn) ([]byte, error) { return l.las
 
 func (l *responsesLane) Relay(w http.ResponseWriter, status int, header http.Header, body []byte) {
 	relayBytes(w, status, header, body)
-}
-
-func (l *responsesLane) Emergency(w http.ResponseWriter, r *http.Request, turn *preparedTurn, failedChars, status int) {
-	l.s.triggerResponsesEmergency(w, r, turn, l.rawBody, failedChars, status)
-}
-
-func (l *responsesLane) Fold(r *http.Request, turn *preparedTurn, failedChars int) (int, error) {
-	return l.s.foldResponses(r, turn, l.rawBody, l.projection, failedChars)
-}
-
-func (l *responsesLane) Replay(turn *preparedTurn, calls []acpCall) (*preparedTurn, bool, error) {
-	results := make([]toolResult, 0, len(calls))
-	for _, call := range calls {
-		text, isError := l.s.executeTurnTool(call, turn)
-		results = append(results, toolResult{id: call.ID, text: text, isError: isError})
-	}
-	l.items = append(l.items, l.last.Output...)
-	for _, result := range results {
-		l.items = append(l.items, responsesFunctionCallOutput(result))
-	}
-	return turn, true, nil
 }

@@ -24,9 +24,10 @@ var compressSchema = map[string]any{
 	"properties": map[string]any{
 		"content": map[string]any{
 			"type":        "string",
-			"description": "ONE plain string holding ALL ranges to compress \u2014 each block starts with its 'm00150\u2013m00220 optional topic' header line followed by that block's summary markdown (a valid JSON string: internal quotes \\\" and newlines \\n; a JSON-encoded array as that string is also accepted). Both endpoints are visible refs: mNNNNN for a unit, bN for a summary block. Batch multiple ranges into ONE call \u2014 do not split into one call per range.",
+			"description": "ONE plain string holding ALL ranges to compress \u2014 each block starts with its 'm00150\u2013m00220 optional topic' header line followed by that block's summary markdown (a valid JSON string: internal quotes \\\" and newlines \\n). A JSON-encoded array of block strings is also accepted (for gateways that stringify arrays). Both endpoints are visible refs: mNNNNN for a unit, bN for a summary block. Batch multiple ranges into ONE call \u2014 do not split into one call per range.",
 		},
 	},
+	"required": []any{"content"},
 }
 
 var decompressSchema = map[string]any{
@@ -34,19 +35,7 @@ var decompressSchema = map[string]any{
 	"properties": map[string]any{
 		"blockId": map[string]any{
 			"type":        "string",
-			"description": "Block ID to decompress (e.g. b5)",
-		},
-		"toFile": map[string]any{
-			"type":        "string",
-			"description": "Optional: write content to file instead of context",
-		},
-		"full": map[string]any{
-			"type":        "boolean",
-			"description": "Restore all the way to original messages",
-		},
-		"imageRef": map[string]any{
-			"type":        "string",
-			"description": "Optional mNNNNN message ref whose IMAGE payload you want restored (an image that was stripped or folded away). Pass \"list\" to enumerate every image currently restorable. Restored images are written to host-readable files and their paths returned \u2014 open them with the read tool. Independent of blockId/range and of CCR.",
+			"description": "Block ID to decompress (e.g. b5, as shown in this request)",
 		},
 	},
 	"required": []any{"blockId"},
@@ -70,47 +59,6 @@ var searchSchema = map[string]any{
 		"limit": map[string]any{"type": "number", "description": "Max results (default 5)"},
 	},
 	"required": []any{"query"},
-}
-
-var cacheSchema = map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"detail": map[string]any{
-			"type":        "string",
-			"enum":        []any{"summary", "full"},
-			"description": "\"summary\" (default): totals, verdicts, notable folds, anomalous requests only. \"full\": every retained fold and its line-item breakdown (most-recent window \u2014 the output states the cap).",
-		},
-	},
-}
-
-var statusSchema = map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"scope": map[string]any{
-			"type":        "string",
-			"description": `"uncompressed": history outside active blocks; "compressed": block ledger; omit = default overview`,
-		},
-		"view": map[string]any{
-			"type":        "string",
-			"description": `"messages" for a per-message listing; "ranges" is the default`,
-		},
-		"tool": map[string]any{
-			"type":        "string",
-			"description": `With view:"messages": only list results of this tool name`,
-		},
-		"sort": map[string]any{
-			"type":        "string",
-			"description": `With view:"messages": order by "size", "time", "tool", or "age"`,
-		},
-		"limit": map[string]any{
-			"type":        "number",
-			"description": "Max entries to list",
-		},
-		"archiveDetail": map[string]any{
-			"type":        "boolean",
-			"description": "List pre-compaction archived blocks per-id instead of grouped by reason",
-		},
-	},
 }
 
 // PTCBindingNote tells a code-mode host's model both calling conventions: from
@@ -165,17 +113,13 @@ func DescriptionFor(name, mode string) string {
 func Description(name string) string {
 	switch name {
 	case "compress":
-		return "Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges \u2014 each block starts with its 'm00150\u2013m00220 optional topic' header line followed by that block's summary (a valid JSON string \u2014 internal quotes \\\", newlines \\n; a JSON-encoded array as that string is also accepted for gateways that stringify arrays). Batch multiple ranges into ONE call \u2014 do not split into one call per range. A range starts and ends on visible refs: mNNNNN for a unit, bN for a summary block. A summary inside, or bounding, the range becomes a nested element of the new block. The newest visible element may never be folded. Use when content is genuinely consumed."
+		return "Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges \u2014 each block starts with its 'm00150\u2013m00220 optional topic' header line followed by that block's summary (a valid JSON string \u2014 internal quotes \\\", newlines \\n; a JSON-encoded array of block strings is also accepted for gateways that stringify arrays). Batch multiple ranges into ONE call \u2014 do not split into one call per range. A range starts and ends on visible refs: mNNNNN for a unit, bN for a summary block. A summary inside, or bounding, the range becomes a nested element of the new block. The newest user message is never matched and may never be folded: ranges may not include it; matching is split before and after it, the newest user message is always visible, and the appendix is never compressible. Use when content is genuinely consumed."
 	case "decompress":
-		return "Temporarily expands one block for the next upstream round only: its original messages are appended at the end of this request and the ledger is unchanged, so the block keeps folding in later requests. blockId is the bN shown in this request. Pass imageRef (an mNNNNN ref) to restore a stripped/folded image's original pixels to a file you open with the read tool; imageRef:\"list\" shows what is restorable."
+		return "Appends one visible block's original content, in normal rendered format, to the end of this request as an appendix. blockId is the bN shown in this request; repeated calls accumulate in the same request, and a new downstream request starts without the appendix. The ledger is unchanged and no rematch/re-render happens, so the block keeps folding in later requests. Text-only downstream/plugin results never drop images silently: non-text parts are rendered as explicit markers ([image: <url>], [image content: <content or prefix>...], [image data URL: <prefix>...]). Read-only."
 	case "delete":
-		return "Permanently removes one block from the ledger. Use only when its summary is wrong or useless: its units become inline again and that range never folds again. blockId is the bN shown in this request."
+		return "Permanently removes one block from the ledger (physical delete; there is no dead/alive state). Every parent expands the deleted block one level in place (tail included; parent summaries are unchanged) so its content is inline again. Only a block decompressed in the current request's appendix may be deleted. blockId is the bN shown in this request."
 	case "search_context":
-		return "Search the current round units (mNNNNN) and the compressed block summaries (bN) by keyword. Use BEFORE decompressing to find the right block."
-	case "acp_status":
-		return "Show context usage and compressible ranges. No args = overview; pass scope/view/tool/sort/limit/archiveDetail for targeted listings."
-	case "acp_cache":
-		return `Prompt-cache reconciliation: grand ledger (total input/cached/output, overall hit rate) with every request's miss split into new content / compression re-pay / upstream-ttl-or-client-rewrite (unattributed stable-prefix misses), plus per-fold economics (breakeven turns vs measured cadence). Defaults to a compact summary (totals + verdicts + anomalies only); pass detail="full" for every fold and its line-item breakdown. Read-only. Call when asked about cache hits, cache invalidation, or what compression costs.`
+		return "Search the current view's units (mNNNNN) and compressed block summaries (bN) by keyword. Read-only: does not modify the ledger or trigger rematch. Use BEFORE decompressing to find the right block."
 	}
 	return ""
 }
@@ -190,10 +134,6 @@ func schemaFor(name string) map[string]any {
 		return deleteSchema
 	case "search_context":
 		return searchSchema
-	case "acp_status":
-		return statusSchema
-	case "acp_cache":
-		return cacheSchema
 	}
 	return map[string]any{"type": "object"}
 }
